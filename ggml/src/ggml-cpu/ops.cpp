@@ -9153,6 +9153,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             // V += v*expf(s - M)
             if (v->type == GGML_TYPE_F16) {
                 ggml_vec_mad_f16_f32(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
+            } else if (v->type == GGML_TYPE_BF16) {
+                // the CPU backend's conversion is vectorised; ggml.c's to_float is not
+                ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) v_data, V32, DV);
+                ggml_vec_mad_f32(DV, VKQ32, V32, vs);
             } else if (v_to_float) {
                 v_to_float(v_data, V32, DV);
                 ggml_vec_mad_f32(DV, VKQ32, V32, vs);
