@@ -11745,6 +11745,33 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    if constexpr (std::is_same_v<T, float>) {
+    if (nbx0 == sizeof(float) && nbd0 == sizeof(float) && (!gated || nbw0 == sizeof(float))) {
+        // contiguous rows: work on the part of each token's row this thread owns, by vector
+        for (int64_t ir = ir0; ir < ir1; ) {
+            const int64_t i0 = ir % n_embd;
+            const int64_t it = ir / n_embd;
+            const int     n  = (int) MIN(ir1 - ir, n_embd - i0);
+
+            float * y = (float *) ((char *) dst->data + i0*nbd0 + it*nbd1);
+            memset(y, 0, n*sizeof(float));
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                const float * xr = (const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
+                if (gated) {
+                    const float * gr = (const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
+                    ggml_vec_mad_sigmoid_f32(n, y, xr, gr);
+                } else {
+                    const float wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                    ggml_vec_mad_f32(n, y, xr, wv);
+                }
+            }
+            ggml_vec_scale_f32(n, y, scale);
+            ir += n;
+        }
+        return;
+    }
+    }
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0 = ir % n_embd;
         const int64_t it = ir / n_embd;
@@ -11840,6 +11867,36 @@ static void ggml_compute_forward_dsv4_hc_post_t(
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    if constexpr (std::is_same_v<T, float>) {
+    if (nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float)) {
+        // contiguous rows: work on the part of each output row this thread owns, by vector
+        for (int64_t ir = ir0; ir < ir1; ) {
+            const int64_t i0   = ir % n_embd;
+            const int64_t idst = (ir / n_embd) % hc;
+            const int64_t it   = ir / (n_embd * hc);
+            const int     n    = (int) MIN(ir1 - ir, n_embd - i0);
+
+            const float * xr = (const float *) ((const char *) x->data + i0*nbx0 + it*nbx1);
+            const float   pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+            float * y = (float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2);
+
+            if (comb) {
+                memset(y, 0, n*sizeof(float));
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    const float * rr = (const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
+                    const float   cv = *(const float *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                    ggml_vec_mad_f32(n, y, rr, cv);
+                }
+            } else {
+                memmove(y, (const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2, n*sizeof(float));
+            }
+            ggml_vec_mad_f32(n, y, xr, pv);
+            ir += n;
+        }
+        return;
+    }
+    }
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0     = ir % n_embd;
