@@ -1173,7 +1173,9 @@ class tensor_traits_common : public tensor_traits_base {
                 }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
-                        spacemit_kernels::rvv::forward_gated_delta_net_f32(params, op);
+                        spacemit_kernels::rvv::forward_gated_delta_net_f32(
+                            params, op, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
+                            ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
                         return true;
                     default:
                         GGML_ABORT("fatal error");

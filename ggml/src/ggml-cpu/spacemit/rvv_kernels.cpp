@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 #if !defined(__riscv_v) || !defined(__riscv_v_intrinsic)
 #    error "riscv v extension or v_intrinsic not enabled"
@@ -3361,7 +3362,631 @@ static void forward_gated_delta_net_one_chunk(
     }
 }
 
-void forward_gated_delta_net_f32(ggml_compute_params * params, ggml_tensor * dst) {
+
+// ---- gated delta net, ported from SpaceMIT's llama.cpp fork (ggml-spacemit, #54 #59 #97) ----
+static inline float rvv_gdn_fused_row_f32(float *            dst,
+                                          const float *      src,
+                                          const vfloat32m8_t kv,
+                                          const vfloat32m8_t qv,
+                                          const vfloat32m8_t dv,
+                                          const float        v_j,
+                                          const float        beta,
+                                          const float        kq,
+                                          const float        scale,
+                                          const size_t       vl) {
+    vfloat32m8_t s      = __riscv_vle32_v_f32m8(src, vl);
+    s                   = __riscv_vfmul_vv_f32m8(s, dv, vl);
+    vfloat32m1_t sum_k  = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    vfloat32m1_t sum_q  = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    sum_k               = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, kv, vl), sum_k, vl);
+    sum_q               = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, qv, vl), sum_q, vl);
+    const float state_k = __riscv_vfmv_f_s_f32m1_f32(sum_k);
+    const float state_q = __riscv_vfmv_f_s_f32m1_f32(sum_q);
+    const float delta_j = (v_j - state_k) * beta;
+    s                   = __riscv_vfmacc_vf_f32m8(s, delta_j, kv, vl);
+    __riscv_vse32_v_f32m8(dst, s, vl);
+    return (state_q + delta_j * kq) * scale;
+}
+
+// A head that fits in m4 leaves registers for the state and reduction
+// temporaries alongside k, q and decay, avoiding whole-vector row-loop spills.
+static inline float rvv_gdn_fused_row_f32(float *            dst,
+                                          const float *      src,
+                                          const vfloat32m4_t kv,
+                                          const vfloat32m4_t qv,
+                                          const vfloat32m4_t dv,
+                                          const float        v_j,
+                                          const float        beta,
+                                          const float        kq,
+                                          const float        scale,
+                                          const size_t       vl) {
+    vfloat32m4_t s      = __riscv_vle32_v_f32m4(src, vl);
+    s                   = __riscv_vfmul_vv_f32m4(s, dv, vl);
+    vfloat32m1_t sum_k  = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    vfloat32m1_t sum_q  = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    sum_k               = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(s, kv, vl), sum_k, vl);
+    sum_q               = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(s, qv, vl), sum_q, vl);
+    const float state_k = __riscv_vfmv_f_s_f32m1_f32(sum_k);
+    const float state_q = __riscv_vfmv_f_s_f32m1_f32(sum_q);
+    const float delta_j = (v_j - state_k) * beta;
+    s                   = __riscv_vfmacc_vf_f32m4(s, delta_j, kv, vl);
+    __riscv_vse32_v_f32m4(dst, s, vl);
+    return (state_q + delta_j * kq) * scale;
+}
+
+static inline float rvv_gdn_dot_f32(const float * x, const float * y, int64_t n) {
+    vfloat32m1_t sum = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (int64_t i = 0; i < n;) {
+        const size_t       vl   = __riscv_vsetvl_e32m8(n - i);
+        const vfloat32m8_t xv   = __riscv_vle32_v_f32m8(x + i, vl);
+        const vfloat32m8_t yv   = __riscv_vle32_v_f32m8(y + i, vl);
+        const vfloat32m8_t prod = __riscv_vfmul_vv_f32m8(xv, yv, vl);
+        sum                     = __riscv_vfredusum_vs_f32m8_f32m1(prod, sum, vl);
+        i += vl;
+    }
+    return __riscv_vfmv_f_s_f32m1_f32(sum);
+}
+
+struct rvv_gdn_decay_dots_f32 {
+    float state_k;
+    float state_q;
+};
+
+// Two-pass row update of the reference implementation: decay the state row,
+// store it back and reduce the two dot products in the same sweep, then apply
+// the delta-rule correction in a second sweep over the rows. The early store
+// keeps the loads of subsequent rows pipelined on the in-order cores, which
+// makes this form the faster one once the chunk has enough tokens that the
+// state stays bandwidth-bound (measured crossover vs the fused form: ~8
+// tokens/chunk; prefill chunks are 64, kda chunks 16).
+template <bool with_query>
+static inline rvv_gdn_decay_dots_f32 rvv_gdn_decay_dots_f32_impl(float *       state,
+                                                                 const float * decay,
+                                                                 float         decay_scalar,
+                                                                 const float * k,
+                                                                 const float * q,
+                                                                 int64_t       n,
+                                                                 bool          kda) {
+    vfloat32m1_t sum_k = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    vfloat32m1_t sum_q = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (int64_t i = 0; i < n;) {
+        const size_t vl = __riscv_vsetvl_e32m8(n - i);
+        vfloat32m8_t s  = __riscv_vle32_v_f32m8(state + i, vl);
+        if (kda) {
+            const vfloat32m8_t d = __riscv_vle32_v_f32m8(decay + i, vl);
+            s                    = __riscv_vfmul_vv_f32m8(s, d, vl);
+        } else {
+            s = __riscv_vfmul_vf_f32m8(s, decay_scalar, vl);
+        }
+        __riscv_vse32_v_f32m8(state + i, s, vl);
+
+        const vfloat32m8_t kv = __riscv_vle32_v_f32m8(k + i, vl);
+        sum_k                 = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, kv, vl), sum_k, vl);
+        if constexpr (with_query) {
+            const vfloat32m8_t qv = __riscv_vle32_v_f32m8(q + i, vl);
+            sum_q = __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, qv, vl), sum_q, vl);
+        }
+        i += vl;
+    }
+    return { __riscv_vfmv_f_s_f32m1_f32(sum_k), __riscv_vfmv_f_s_f32m1_f32(sum_q) };
+}
+
+static inline void rvv_gdn_update_f32(float * state, const float * k, float delta, int64_t n) {
+    for (int64_t i = 0; i < n;) {
+        const size_t       vl = __riscv_vsetvl_e32m8(n - i);
+        vfloat32m8_t       s  = __riscv_vle32_v_f32m8(state + i, vl);
+        const vfloat32m8_t kv = __riscv_vle32_v_f32m8(k + i, vl);
+        s                     = __riscv_vfmacc_vf_f32m8(s, delta, kv, vl);
+        __riscv_vse32_v_f32m8(state + i, s, vl);
+        i += vl;
+    }
+}
+
+// Ported from ggml-cpu/spacemit (linpengt/qwen35-opt); the IME variant (off by default there) is not.
+// ---- chunkwise gated delta net (prefill) ----
+// Per head, with S the k x v state (the op stores its transpose), chunk-local cumulative log decay
+// gam_r = sum_{s<=r} g_s, Gam_r = exp(gam_r) and E_rs = exp(gam_r - gam_s) <= 1 for s <= r:
+//   U   = (I + L)^-1 * beta (V - Gam K S0),  L_rs = beta_r E_rs (k_r . k_s), s < r   (forward substitution)
+//   O   = scale (Gam Q S0 + (E o QK^T)_lower-incl U)
+//   S1  = Gam_C S0 + (E_C. o K)^T U
+// which equals the token recurrence S_t = e^{g_t} S_{t-1} + k_t beta_t (v_t - e^{g_t} S_{t-1}^T k_t)^T,
+// o_t = scale S_t^T q_t, up to float rounding. All products are 4-row blocked RVV matmuls.
+// Default chunk 16: everything runs at the A100's fp32 vector rate, so smaller chunks (less C^2 work) are
+// faster (Qwen3.6 pp512 GDN ms/token: chunk 8 1.23, 16 1.29, 32 1.53, 64 1.98, 128 2.74; recurrence 2.56).
+// KLD vs the recurrence is 0.004-0.005 for all chunk sizes (rounding-level for this MoE model).
+constexpr int64_t GDN_CHUNK_SIZE    = 16;
+// 128 bytes is a suitable alignment size for the TCM state buffer.
+constexpr size_t  GDN_TCM_ALIGNMENT = 128;
+
+// C[m x n] = (C0 ? c0s * C0 : 0) + A[m x k] B[k x n]. A rows strided by lda; B, C, C0 rows contiguous
+// with leading dims ldb, ldc, ldc0; n <= vlmax(e32m4). C may alias C0 (row-wise in place).
+static void gdn_gemm(int64_t       m,
+                     int64_t       n,
+                     int64_t       k,
+                     const float * A,
+                     int64_t       lda,
+                     const float * B,
+                     int64_t       ldb,
+                     float *       C,
+                     int64_t       ldc,
+                     const float * C0,
+                     int64_t       ldc0,
+                     float         c0s) {
+    const size_t vl = __riscv_vsetvl_e32m4(n);
+    int64_t      r  = 0;
+    for (; r + 4 <= m; r += 4) {
+        vfloat32m4_t c0, c1, c2, c3;
+        if (C0) {
+            c0 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(C0 + (r + 0) * ldc0, vl), c0s, vl);
+            c1 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(C0 + (r + 1) * ldc0, vl), c0s, vl);
+            c2 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(C0 + (r + 2) * ldc0, vl), c0s, vl);
+            c3 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(C0 + (r + 3) * ldc0, vl), c0s, vl);
+        } else {
+            c0 = c1 = c2 = c3 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        }
+        const float * a0 = A + (r + 0) * lda;
+        const float * a1 = A + (r + 1) * lda;
+        const float * a2 = A + (r + 2) * lda;
+        const float * a3 = A + (r + 3) * lda;
+        for (int64_t p = 0; p < k; ++p) {
+            const vfloat32m4_t b = __riscv_vle32_v_f32m4(B + p * ldb, vl);
+            c0                   = __riscv_vfmacc_vf_f32m4(c0, a0[p], b, vl);
+            c1                   = __riscv_vfmacc_vf_f32m4(c1, a1[p], b, vl);
+            c2                   = __riscv_vfmacc_vf_f32m4(c2, a2[p], b, vl);
+            c3                   = __riscv_vfmacc_vf_f32m4(c3, a3[p], b, vl);
+        }
+        __riscv_vse32_v_f32m4(C + (r + 0) * ldc, c0, vl);
+        __riscv_vse32_v_f32m4(C + (r + 1) * ldc, c1, vl);
+        __riscv_vse32_v_f32m4(C + (r + 2) * ldc, c2, vl);
+        __riscv_vse32_v_f32m4(C + (r + 3) * ldc, c3, vl);
+    }
+    for (; r < m; ++r) {
+        vfloat32m4_t  c = C0 ? __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(C0 + r * ldc0, vl), c0s, vl) :
+                               __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        const float * a = A + r * lda;
+        for (int64_t p = 0; p < k; ++p) {
+            c = __riscv_vfmacc_vf_f32m4(c, a[p], __riscv_vle32_v_f32m4(B + p * ldb, vl), vl);
+        }
+        __riscv_vse32_v_f32m4(C + r * ldc, c, vl);
+    }
+}
+
+// dst[j * ld_dst + i] = src[i * ld_src + j] for an n x n block (n <= vlmax(e32m4))
+static void gdn_transpose(int64_t       n_rows,
+                          int64_t       n_cols,
+                          const float * src,
+                          int64_t       ld_src,
+                          float *       dst,
+                          int64_t       ld_dst) {
+    const size_t vl = __riscv_vsetvl_e32m4(n_cols);
+    for (int64_t i = 0; i < n_rows; ++i) {
+        __riscv_vsse32_v_f32m4(dst + i, ld_dst * sizeof(float), __riscv_vle32_v_f32m4(src + i * ld_src, vl), vl);
+    }
+}
+
+struct gdn_chunk_args {
+    const ggml_tensor *src_q, *src_k, *src_v, *src_g, *src_beta;
+    int64_t            S_v, H, n_tokens;
+    float              scale;
+};
+
+// One (head, seq). A null s_out leaves the committed state intact.
+static void gdn_chunked_head(const gdn_chunk_args & a,
+                             int64_t                iq1,
+                             int64_t                ik1,
+                             int64_t                iv1,
+                             int64_t                iq3,
+                             int64_t                ik3,
+                             int64_t                iv3,
+                             const float *          s_in,
+                             float *                s_out,
+                             float *                attn_data) {
+    const int64_t D  = a.S_v;
+    const int64_t CS = GDN_CHUNK_SIZE;
+
+    static thread_local std::vector<float> buf;
+    // State, seven token tiles, three chunk matrices, and four per-token vectors.
+    // All accesses use their logical lengths; no extra tail padding is needed.
+    const size_t                           need = D * D + 7 * CS * D + 3 * CS * CS + 4 * CS;
+    if (buf.size() < need) {
+        buf.resize(need);
+    }
+    float * S   = buf.data();
+    float * Qc  = S + D * D;
+    float * Kc  = Qc + CS * D;
+    float * U   = Kc + CS * D;   // v rows, then U in place
+    float * KT  = U + CS * D;    // D x CS
+    float * KTs = KT + CS * D;   // D x CS, columns scaled by exp(gam_C - gam_s)
+    float * P   = KTs + CS * D;  // K S0, then reused
+    float * QS  = P + CS * D;    // Q S0 (rows scaled by Gam)
+    float * KK  = QS + CS * D;   // CS x CS
+    float * QK  = KK + CS * CS;
+    float * E   = QK + CS * CS;
+    float * gam = E + CS * CS;
+    float * Gam = gam + CS;
+    float * bet = Gam + CS;
+    float * wst = bet + CS;
+
+    const size_t vl = __riscv_vsetvl_e32m4(D);
+
+    gdn_transpose(D, D, s_in, D, S, D);  // S[i][j] = s_in[j][i]
+
+    GGML_TENSOR_LOCALS(size_t, nbq, a.src_q, nb);
+    GGML_TENSOR_LOCALS(size_t, nbk, a.src_k, nb);
+    GGML_TENSOR_LOCALS(size_t, nbv, a.src_v, nb);
+    GGML_TENSOR_LOCALS(size_t, nbg, a.src_g, nb);
+    GGML_TENSOR_LOCALS(size_t, nbb, a.src_beta, nb);
+
+    for (int64_t t0 = 0; t0 < a.n_tokens; t0 += CS) {
+        const int64_t Cn = std::min(CS, a.n_tokens - t0);
+
+        float acc_g = 0.0f;
+        for (int64_t r = 0; r < Cn; ++r) {
+            const int64_t t = t0 + r;
+            memcpy(Qc + r * D, (const char *) a.src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1, D * sizeof(float));
+            memcpy(Kc + r * D, (const char *) a.src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1, D * sizeof(float));
+            memcpy(U + r * D, (const char *) a.src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1, D * sizeof(float));
+            acc_g += *(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            gam[r] = acc_g;
+            Gam[r] = expf(acc_g);
+            bet[r] = *(const float *) ((const char *) a.src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+        }
+        for (int64_t r = 0; r < Cn; ++r) {
+            for (int64_t c = 0; c <= r; ++c) {
+                E[r * CS + c] = expf(gam[r] - gam[c]);
+            }
+            wst[r] = expf(gam[Cn - 1] - gam[r]);
+        }
+
+        gdn_transpose(Cn, D, Kc, D, KT, CS);                           // KT[i][r] = K[r][i]
+        gdn_gemm(Cn, Cn, D, Kc, D, KT, CS, KK, CS, nullptr, 0, 0.0f);  // K K^T
+        gdn_gemm(Cn, Cn, D, Qc, D, KT, CS, QK, CS, nullptr, 0, 0.0f);  // Q K^T
+        gdn_gemm(Cn, D, D, Kc, D, S, D, P, D, nullptr, 0, 0.0f);       // K S0
+        gdn_gemm(Cn, D, D, Qc, D, S, D, QS, D, nullptr, 0, 0.0f);      // Q S0
+
+        // U_r = beta_r (v_r - Gam_r P_r) - sum_{s<r} beta_r E_rs KK_rs U_s
+        for (int64_t r = 0; r < Cn; ++r) {
+            vfloat32m4_t u = __riscv_vle32_v_f32m4(U + r * D, vl);
+            u              = __riscv_vfnmsac_vf_f32m4(u, Gam[r], __riscv_vle32_v_f32m4(P + r * D, vl), vl);
+            u              = __riscv_vfmul_vf_f32m4(u, bet[r], vl);
+            for (int64_t c = 0; c < r; ++c) {
+                const float l = bet[r] * E[r * CS + c] * KK[r * CS + c];
+                u             = __riscv_vfnmsac_vf_f32m4(u, l, __riscv_vle32_v_f32m4(U + c * D, vl), vl);
+            }
+            __riscv_vse32_v_f32m4(U + r * D, u, vl);
+        }
+
+        // O = scale (Gam Q S0 + A U), A_rs = E_rs QK_rs for s <= r (zero above the diagonal)
+        for (int64_t r = 0; r < Cn; ++r) {
+            float * qkr = QK + r * CS;
+            for (int64_t c = 0; c <= r; ++c) {
+                qkr[c] *= E[r * CS + c];
+            }
+            for (int64_t c = r + 1; c < Cn; ++c) {
+                qkr[c] = 0.0f;
+            }
+            float * qs = QS + r * D;
+            __riscv_vse32_v_f32m4(qs, __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(qs, vl), Gam[r], vl), vl);
+        }
+        gdn_gemm(Cn, D, Cn, QK, CS, U, D, P, D, QS, D, 1.0f);
+        for (int64_t r = 0; r < Cn; ++r) {
+            __riscv_vse32_v_f32m4(attn_data + (t0 + r) * D * a.H,
+                                  __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(P + r * D, vl), a.scale, vl), vl);
+        }
+
+        // S = Gam_C S + KTs U
+        for (int64_t i = 0; i < D; ++i) {
+            for (int64_t c = 0; c < Cn; ++c) {
+                KTs[i * CS + c] = KT[i * CS + c] * wst[c];
+            }
+        }
+        gdn_gemm(D, D, Cn, KTs, CS, U, D, S, D, S, D, Gam[Cn - 1]);
+    }
+
+    if (s_out) {
+        gdn_transpose(D, D, S, D, s_out, D);
+    }
+}
+
+// Transposed state makes each vector lane an independent output row. Four partial
+// sums shorten the dot-product dependency chains without reducing across lanes.
+// The four-way unroll requires d % 4 == 0, checked by the dispatcher.
+static __attribute__((noinline)) void gdn_recurrent_transposed(float *       state,
+                                                               const float * k,
+                                                               const float * q,
+                                                               float         decay_scalar,
+                                                               const float * v,
+                                                               float         beta,
+                                                               float         kq,
+                                                               float         scale,
+                                                               float *       out,
+                                                               int64_t       d) {
+    for (int64_t j = 0; j < d;) {
+        const size_t vl = __riscv_vsetvl_e32m2(d - j);
+        auto         k0 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        auto         k1 = k0, k2 = k0, k3 = k0, q0 = k0, q1 = k0, q2 = k0, q3 = k0;
+        for (int64_t i = 0; i < d; i += 4) {
+            auto s0 = __riscv_vle32_v_f32m2(state + (i + 0) * d + j, vl);
+            auto s1 = __riscv_vle32_v_f32m2(state + (i + 1) * d + j, vl);
+            auto s2 = __riscv_vle32_v_f32m2(state + (i + 2) * d + j, vl);
+            auto s3 = __riscv_vle32_v_f32m2(state + (i + 3) * d + j, vl);
+            s0      = __riscv_vfmul_vf_f32m2(s0, decay_scalar, vl);
+            s1      = __riscv_vfmul_vf_f32m2(s1, decay_scalar, vl);
+            s2      = __riscv_vfmul_vf_f32m2(s2, decay_scalar, vl);
+            s3      = __riscv_vfmul_vf_f32m2(s3, decay_scalar, vl);
+            k0      = __riscv_vfadd_vv_f32m2(k0, __riscv_vfmul_vf_f32m2(s0, k[i + 0], vl), vl);
+            k1      = __riscv_vfadd_vv_f32m2(k1, __riscv_vfmul_vf_f32m2(s1, k[i + 1], vl), vl);
+            k2      = __riscv_vfadd_vv_f32m2(k2, __riscv_vfmul_vf_f32m2(s2, k[i + 2], vl), vl);
+            k3      = __riscv_vfadd_vv_f32m2(k3, __riscv_vfmul_vf_f32m2(s3, k[i + 3], vl), vl);
+            q0      = __riscv_vfadd_vv_f32m2(q0, __riscv_vfmul_vf_f32m2(s0, q[i + 0], vl), vl);
+            q1      = __riscv_vfadd_vv_f32m2(q1, __riscv_vfmul_vf_f32m2(s1, q[i + 1], vl), vl);
+            q2      = __riscv_vfadd_vv_f32m2(q2, __riscv_vfmul_vf_f32m2(s2, q[i + 2], vl), vl);
+            q3      = __riscv_vfadd_vv_f32m2(q3, __riscv_vfmul_vf_f32m2(s3, q[i + 3], vl), vl);
+        }
+        const auto sk =
+            __riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(k0, k1, vl), __riscv_vfadd_vv_f32m2(k2, k3, vl), vl);
+        const auto sq =
+            __riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(q0, q1, vl), __riscv_vfadd_vv_f32m2(q2, q3, vl), vl);
+        auto delta = __riscv_vfsub_vv_f32m2(__riscv_vle32_v_f32m2(v + j, vl), sk, vl);
+        delta      = __riscv_vfmul_vf_f32m2(delta, beta, vl);
+        __riscv_vse32_v_f32m2(out + j, __riscv_vfmul_vf_f32m2(__riscv_vfmacc_vf_f32m2(sq, kq, delta, vl), scale, vl),
+                              vl);
+        for (int64_t i = 0; i < d; i += 4) {
+            auto s0 = __riscv_vle32_v_f32m2(state + (i + 0) * d + j, vl);
+            auto s1 = __riscv_vle32_v_f32m2(state + (i + 1) * d + j, vl);
+            auto s2 = __riscv_vle32_v_f32m2(state + (i + 2) * d + j, vl);
+            auto s3 = __riscv_vle32_v_f32m2(state + (i + 3) * d + j, vl);
+            s0      = __riscv_vfmul_vf_f32m2(s0, decay_scalar, vl);
+            s1      = __riscv_vfmul_vf_f32m2(s1, decay_scalar, vl);
+            s2      = __riscv_vfmul_vf_f32m2(s2, decay_scalar, vl);
+            s3      = __riscv_vfmul_vf_f32m2(s3, decay_scalar, vl);
+            s0      = __riscv_vfmacc_vf_f32m2(s0, k[i + 0], delta, vl);
+            s1      = __riscv_vfmacc_vf_f32m2(s1, k[i + 1], delta, vl);
+            s2      = __riscv_vfmacc_vf_f32m2(s2, k[i + 2], delta, vl);
+            s3      = __riscv_vfmacc_vf_f32m2(s3, k[i + 3], delta, vl);
+            __riscv_vse32_v_f32m2(state + (i + 0) * d + j, s0, vl);
+            __riscv_vse32_v_f32m2(state + (i + 1) * d + j, s1, vl);
+            __riscv_vse32_v_f32m2(state + (i + 2) * d + j, s2, vl);
+            __riscv_vse32_v_f32m2(state + (i + 3) * d + j, s3, vl);
+        }
+        j += vl;
+    }
+}
+
+// Decode with a full m4 row: load the next two independent rows before updating this pair.
+// Two-way unrolling overlaps row loads with computation; the dispatcher requires even d.
+static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *       dst,
+                                                                   const float * src,
+                                                                   const float * k,
+                                                                   const float * q,
+                                                                   const float * v,
+                                                                   float         decay,
+                                                                   float         beta,
+                                                                   float         kq,
+                                                                   float         scale,
+                                                                   int64_t       d,
+                                                                   float *       out) {
+    const size_t vl = __riscv_vsetvl_e32m4(d);
+    const auto   kv = __riscv_vle32_v_f32m4(k, vl);
+    const auto   qv = __riscv_vle32_v_f32m4(q, vl);
+    auto         s0 = __riscv_vle32_v_f32m4(src, vl);
+    auto         s1 = __riscv_vle32_v_f32m4(src + d, vl);
+    for (int64_t j = 0; j < d; j += 2) {
+        auto next0 = s0;
+        auto next1 = s1;
+        if (j + 2 < d) {
+            next0 = __riscv_vle32_v_f32m4(src + (j + 2) * d, vl);
+            next1 = __riscv_vle32_v_f32m4(src + (j + 3) * d, vl);
+            // Keep both loads before the arithmetic below in generated code.
+            asm volatile("" : "+vr"(next0), "+vr"(next1));
+        }
+        s0                 = __riscv_vfmul_vf_f32m4(s0, decay, vl);
+        s1                 = __riscv_vfmul_vf_f32m4(s1, decay, vl);
+        const auto  zero   = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+        const auto  pk0    = __riscv_vfmul_vv_f32m4(s0, kv, vl);
+        const auto  pk1    = __riscv_vfmul_vv_f32m4(s1, kv, vl);
+        const auto  sk0    = __riscv_vfredusum_vs_f32m4_f32m1(pk0, zero, vl);
+        const auto  sk1    = __riscv_vfredusum_vs_f32m4_f32m1(pk1, zero, vl);
+        const auto  pq0    = __riscv_vfmul_vv_f32m4(s0, qv, vl);
+        const auto  pq1    = __riscv_vfmul_vv_f32m4(s1, qv, vl);
+        const auto  sq0    = __riscv_vfredusum_vs_f32m4_f32m1(pq0, zero, vl);
+        const auto  sq1    = __riscv_vfredusum_vs_f32m4_f32m1(pq1, zero, vl);
+        const float delta0 = (v[j] - __riscv_vfmv_f_s_f32m1_f32(sk0)) * beta;
+        const float delta1 = (v[j + 1] - __riscv_vfmv_f_s_f32m1_f32(sk1)) * beta;
+        s0                 = __riscv_vfmacc_vf_f32m4(s0, delta0, kv, vl);
+        s1                 = __riscv_vfmacc_vf_f32m4(s1, delta1, kv, vl);
+        __riscv_vse32_v_f32m4(dst + j * d, s0, vl);
+        __riscv_vse32_v_f32m4(dst + (j + 1) * d, s1, vl);
+        const float y0 = (__riscv_vfmv_f_s_f32m1_f32(sq0) + delta0 * kq) * scale;
+        const float y1 = (__riscv_vfmv_f_s_f32m1_f32(sq1) + delta1 * kq) * scale;
+        out[j]         = y0;
+        out[j + 1]     = y1;
+        if (j + 2 < d) {
+            s0 = next0;
+            s1 = next1;
+        }
+    }
+}
+
+// The fork's entry point, for one snapshot slot and no replay. Each thread takes whole
+// heads. tcm/tcm_size is this worker's TCM buffer, or null.
+static void forward_gated_delta_net_heads(const ggml_compute_params * params, ggml_tensor * op, void * tcm,
+                                          size_t tcm_size) {
+    const ggml_tensor * src_q     = op->src[0];
+    const ggml_tensor * src_k     = op->src[1];
+    const ggml_tensor * src_v     = op->src[2];
+    const ggml_tensor * src_g     = op->src[3];
+    const ggml_tensor * src_beta  = op->src[4];
+    const ggml_tensor * src_state = op->src[5];
+
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+
+    GGML_ASSERT(ggml_is_contiguous_rows(src_q) && ggml_is_contiguous_rows(src_k) && ggml_is_contiguous_rows(src_v));
+    GGML_ASSERT(ggml_is_contiguous(src_g) && ggml_is_contiguous(src_beta) && ggml_is_contiguous(src_state));
+    GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_v);
+    GGML_ASSERT(src_beta->ne[0] == 1);
+
+    const int64_t nr  = H * n_seqs;
+    const int64_t dr  = (nr + params->nth - 1) / params->nth;
+    const int64_t ir0 = dr * params->ith;
+    const int64_t ir1 = std::min(nr, ir0 + dr);
+    if (ir0 >= ir1) {
+        return;
+    }
+
+    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
+    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+    const int64_t state_elems      = S_v * S_v;
+    float *       attn_out_base    = (float *) op->data;
+    float *       state_out_base   = attn_out_base + attn_score_elems;
+    const float * state_in_base    = (const float *) src_state->data;
+
+    const float scale = 1.0f / sqrtf((float) S_v);
+    // Scalar GDN uses g[0]; KDA supplies one gate per state column.
+    const bool  kda   = src_g->ne[0] == S_v;
+
+    // Prefill with the state transposed in TCM: each vector lane is one output row.
+    const uintptr_t tcm_begin  = reinterpret_cast<uintptr_t>(tcm);
+    const size_t    tcm_offset = tcm ? align_up(tcm_begin, GDN_TCM_ALIGNMENT) - tcm_begin : 0;
+    const size_t    tcm_bytes  = (S_v * S_v + 3 * S_v) * sizeof(float);
+    const bool      transposed = tcm && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v % 4 == 0 &&
+                            S_v >= (int64_t) __riscv_vsetvlmax_e32m2() && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
+                            tcm_offset <= tcm_size && tcm_bytes <= tcm_size - tcm_offset;
+    float * tcm_state = transposed ? reinterpret_cast<float *>(tcm_begin + tcm_offset) : nullptr;
+    float * staged    = transposed ? tcm_state + S_v * S_v : nullptr;
+
+    // Prefill without TCM: the chunkwise form.
+    const bool chunked = !transposed && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4();
+    const gdn_chunk_args chunk_args = { src_q, src_k, src_v, src_g, src_beta, S_v, H, n_tokens, scale };
+    // Decode and short tails: a single pass over the state per token.
+    const bool fused    = n_tokens <= 4 && S_v <= (int64_t) __riscv_vsetvlmax_e32m8();
+    const bool two_pass = !fused && !transposed && !chunked;
+    std::vector<float> scratch(two_pass ? (size_t) (3 * S_v) : kda ? (size_t) S_v : 0);
+    float * decay   = scratch.data();
+    float * delta   = two_pass ? decay + S_v : nullptr;
+    float * state_q = two_pass ? delta + S_v : nullptr;
+
+    const int64_t rq3 = src_v->ne[3] / src_q->ne[3];
+    const int64_t rk3 = src_v->ne[3] / src_k->ne[3];
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t iv1 = ir % H;
+        const int64_t iv3 = ir / H;
+        const int64_t iq1 = iv1 % src_q->ne[1];
+        const int64_t ik1 = iv1 % src_k->ne[1];
+        const int64_t iq3 = iv3 / rq3;
+        const int64_t ik3 = iv3 / rk3;
+
+        float *       state_dst = state_out_base + (iv3 * H + iv1) * state_elems;
+        const float * s_in      = state_in_base + iv3 * state_seq_stride + iv1 * state_elems;
+        float *       attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+        if (chunked) {
+            gdn_chunked_head(chunk_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, state_dst, attn_data);
+            continue;
+        }
+
+        float * s_out = transposed ? tcm_state : state_dst;
+        if (transposed) {
+            gdn_transpose(S_v, S_v, s_in, S_v, s_out, S_v);
+        } else if (!fused && s_out != s_in) {
+            memcpy(s_out, s_in, (size_t) (S_v * S_v) * sizeof(float));
+        }
+        // The fused form reads the input state on the first token and writes the output.
+        const float * s_cur = s_in;
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const float * q    = (const float *) ((const char *) src_q->data + iq3 * src_q->nb[3] + t * src_q->nb[2] +
+                                               iq1 * src_q->nb[1]);
+            const float * k    = (const float *) ((const char *) src_k->data + ik3 * src_k->nb[3] + t * src_k->nb[2] +
+                                               ik1 * src_k->nb[1]);
+            const float * v    = (const float *) ((const char *) src_v->data + iv3 * src_v->nb[3] + t * src_v->nb[2] +
+                                               iv1 * src_v->nb[1]);
+            const float   beta = *(const float *) ((const char *) src_beta->data + iv3 * src_beta->nb[3] +
+                                                 t * src_beta->nb[2] + iv1 * src_beta->nb[1]);
+            const float * g    = (const float *) ((const char *) src_g->data + iv3 * src_g->nb[3] + t * src_g->nb[2] +
+                                               iv1 * src_g->nb[1]);
+
+            if (transposed) {
+                memcpy(staged, k, S_v * sizeof(float));
+                memcpy(staged + S_v, q, S_v * sizeof(float));
+                memcpy(staged + 2 * S_v, v, S_v * sizeof(float));
+                k = staged;
+                q = staged + S_v;
+                v = staged + 2 * S_v;
+            }
+            const float kq = rvv_gdn_dot_f32(k, q, S_v);
+
+            if (transposed) {
+                gdn_recurrent_transposed(s_out, k, q, expf(g[0]), v, beta, kq, scale, attn_data, S_v);
+            } else if (fused) {
+                float decay_scalar = 0.0f;
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        decay[i] = expf(g[i]);
+                    }
+                } else {
+                    decay_scalar = expf(g[0]);
+                }
+
+                if (n_tokens == 1 && !kda && S_v % 2 == 0 && S_v == (int64_t) __riscv_vsetvlmax_e32m4()) {
+                    gdn_recurrent_rows_lookahead(s_out, s_cur, k, q, v, decay_scalar, beta, kq, scale, S_v, attn_data);
+                } else if (S_v <= (int64_t) __riscv_vsetvlmax_e32m4()) {
+                    const size_t       vl = __riscv_vsetvl_e32m4(S_v);
+                    const vfloat32m4_t kv = __riscv_vle32_v_f32m4(k, vl);
+                    const vfloat32m4_t qv = __riscv_vle32_v_f32m4(q, vl);
+                    const vfloat32m4_t dv =
+                        kda ? __riscv_vle32_v_f32m4(decay, vl) : __riscv_vfmv_v_f_f32m4(decay_scalar, vl);
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        attn_data[j] = rvv_gdn_fused_row_f32(s_out + j * S_v, s_cur + j * S_v, kv, qv, dv, v[j], beta,
+                                                             kq, scale, vl);
+                    }
+                } else {
+                    const size_t       vl = __riscv_vsetvl_e32m8(S_v);
+                    const vfloat32m8_t kv = __riscv_vle32_v_f32m8(k, vl);
+                    const vfloat32m8_t qv = __riscv_vle32_v_f32m8(q, vl);
+                    const vfloat32m8_t dv =
+                        kda ? __riscv_vle32_v_f32m8(decay, vl) : __riscv_vfmv_v_f_f32m8(decay_scalar, vl);
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        attn_data[j] = rvv_gdn_fused_row_f32(s_out + j * S_v, s_cur + j * S_v, kv, qv, dv, v[j], beta,
+                                                             kq, scale, vl);
+                    }
+                }
+                s_cur = s_out;
+            } else {
+                float decay_scalar = 0.0f;
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        decay[i] = expf(g[i]);
+                    }
+                } else {
+                    decay_scalar = expf(g[0]);
+                }
+
+                for (int64_t j = 0; j < S_v; ++j) {
+                    const auto dots = rvv_gdn_decay_dots_f32_impl<true>(s_out + j * S_v, decay, decay_scalar, k, q, S_v, kda);
+                    delta[j]        = (v[j] - dots.state_k) * beta;
+                    state_q[j]      = dots.state_q;
+                }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    rvv_gdn_update_f32(s_out + j * S_v, k, delta[j], S_v);
+                    attn_data[j] = (state_q[j] + delta[j] * kq) * scale;
+                }
+            }
+            attn_data += S_v * H;
+        }
+        if (transposed) {
+            gdn_transpose(S_v, S_v, s_out, S_v, state_dst, S_v);
+        }
+    }
+}
+
+void forward_gated_delta_net_f32(ggml_compute_params * params, ggml_tensor * dst, void * tcm, size_t tcm_size) {
+    if (ggml_get_op_params_i32(dst, 0) == 1) {
+        forward_gated_delta_net_heads(params, dst, tcm, tcm_size);
+        return;
+    }
     ggml_tensor * src_v = dst->src[2];
 
     int ith = params->ith;
