@@ -473,15 +473,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 }
             }
 
+            // Copy whole panels. The repack interleaves NB_COLS columns per k-block and pads the last
+            // panel to NB_COLS, so the first nb_real * row_stride_b bytes of a partial panel hold only
+            // its first k-blocks; the rest of b_col would keep the previous panel's weights.
             const bool has_pair = ((ith & 1) != 0) || (ith + 1 < nth);
 
             const int64_t ni0     = (int64_t) ith * NB_COLS;
             const bool    active0 = ni0 < gemm_n;
-            const int64_t nb0     = active0 ? std::min(gemm_n - ni0, (int64_t) NB_COLS) : 0;
 
             if (ith % 2 == 0 && active0) {
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
-                                                nb0 * row_stride_b);
+                                                per_nb_cols_wsize);
                 if (a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
@@ -496,7 +498,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
-                                                nb0 * row_stride_b);
+                                                per_nb_cols_wsize);
             }
 
             const int64_t base_start = (int64_t) (ith & ~1) * NB_COLS;
@@ -532,9 +534,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
                 const int64_t next_ni = ni + NB_COLS * nth;
                 if (next_ni < gemm_n) {
-                    const int64_t next_nb = std::min(gemm_n - next_ni, (int64_t) NB_COLS);
                     spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + next_ni * row_stride_b,
-                                                    next_nb * row_stride_b);
+                                                    per_nb_cols_wsize);
                 }
             }
         } else {
