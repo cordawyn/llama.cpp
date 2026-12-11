@@ -1161,23 +1161,10 @@ class tensor_traits_common : public tensor_traits_base {
                 }
                 return true;
             case GGML_OP_CONCAT:
-                {
-                    const int32_t dim = ggml_get_op_params_i32(op, 0);
-                    if (dim == 0 && op->type == op->src[0]->type) {
-                        switch (op->src[0]->type) {
-                            case GGML_TYPE_F32:
-                                spacemit_kernels::rvv::forward_concat<int32_t>(params, op);
-                                return true;
-                            case GGML_TYPE_F16:
-                                spacemit_kernels::rvv::forward_concat<int16_t>(params, op);
-                                return true;
-                            default:
-                                break;
-                        }
-                    }
-
-                    ggml_compute_forward_concat(params, op);
-                }
+                // The generic op copies rows in tiles, so a transposed source (Qwen4's conv
+                // input) is read along neighbouring rows. forward_concat copies one element
+                // at a time in row order, a cache miss per element for such a source.
+                ggml_compute_forward_concat(params, op);
                 return true;
             case GGML_OP_GATED_DELTA_NET:
                 // the generic kernel does the replay of pending tokens (op param 1)
