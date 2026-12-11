@@ -1338,6 +1338,103 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+// bf16 weights times a batch of f32 activations, for a short k, without reductions.
+// GGML_RV_BF16_KMAJOR=0 turns it off.
+static bool ggml_rv_bf16_kmajor_enabled(void) {
+    const char * e = getenv("GGML_RV_BF16_KMAJOR");
+    return e == NULL || atoi(e) != 0;
+}
+
+// the kernel's limits: one block of weight rows, k-major, must fit on the stack
+static bool ggml_rv_bf16_kmajor_fits(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
+    const int64_t k = src0->ne[0];
+    return src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
+           k <= 512 && (size_t) k*__riscv_vsetvlmax_e32m4()*sizeof(uint16_t) <= 128*1024 &&
+           src1->ne[1] >= 32 &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           src0->nb[1] == (size_t) k*sizeof(uint16_t) && ggml_is_contiguous(src1);
+}
+
+// Each work item is a block of weight rows, one vector long (128 at VLEN 1024), and a share of
+// the tokens. The block is copied k-major, so that weight row i's l-th element lies at l*bm + i.
+// Then dst[j][i..] += x[j][l] * w[l][i..] over l, six tokens at a time: a vector of outputs per
+// token, written whole, with no reduction. bf16 widens to f32 by a shift; x stays f32.
+static void ggml_compute_forward_mul_mat_bf16_kmajor(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    const int64_t k = src0->ne[0];
+    const int64_t m = src0->ne[1];
+    const int64_t n = src1->ne[1];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const size_t  bm_max  = __riscv_vsetvlmax_e32m4();
+    const int64_t n_mb    = (m + bm_max - 1)/bm_max;
+    const int64_t n_split = n_mb >= nth ? 1 : (nth + n_mb - 1)/n_mb;
+    const int64_t nc      = (n + n_split - 1)/n_split;
+
+    uint16_t wt[k*bm_max];
+
+    for (int64_t item = ith; item < n_mb*n_split; item += nth) {
+        const int64_t i0 = (item/n_split)*bm_max;
+        const size_t  bm = (size_t) MIN((int64_t) bm_max, m - i0);
+        const int64_t j0 = (item%n_split)*nc;
+        const int64_t j1 = MIN(n, j0 + nc);
+        if (j0 >= j1) {
+            continue;
+        }
+
+        const uint16_t * w = (const uint16_t *) ((const char *) src0->data + i0*src0->nb[1]);
+        for (int64_t l = 0; l < k; l++) {
+            __riscv_vse16_v_u16m2(wt + l*bm, __riscv_vlse16_v_u16m2(w + l, k*sizeof(uint16_t), bm), bm);
+        }
+
+#define WROW(l) __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4( \
+            __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(wt + (l)*bm, bm), bm), 16, bm))
+        int64_t j = j0;
+        for (; j + 6 <= j1; j += 6) {
+            const float * x0 = (const float *) ((const char *) src1->data + (j + 0)*src1->nb[1]);
+            const float * x1 = (const float *) ((const char *) src1->data + (j + 1)*src1->nb[1]);
+            const float * x2 = (const float *) ((const char *) src1->data + (j + 2)*src1->nb[1]);
+            const float * x3 = (const float *) ((const char *) src1->data + (j + 3)*src1->nb[1]);
+            const float * x4 = (const float *) ((const char *) src1->data + (j + 4)*src1->nb[1]);
+            const float * x5 = (const float *) ((const char *) src1->data + (j + 5)*src1->nb[1]);
+            vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, bm);
+            vfloat32m4_t a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0;
+            for (int64_t l = 0; l < k; l++) {
+                const vfloat32m4_t wl = WROW(l);
+                a0 = __riscv_vfmacc_vf_f32m4(a0, x0[l], wl, bm);
+                a1 = __riscv_vfmacc_vf_f32m4(a1, x1[l], wl, bm);
+                a2 = __riscv_vfmacc_vf_f32m4(a2, x2[l], wl, bm);
+                a3 = __riscv_vfmacc_vf_f32m4(a3, x3[l], wl, bm);
+                a4 = __riscv_vfmacc_vf_f32m4(a4, x4[l], wl, bm);
+                a5 = __riscv_vfmacc_vf_f32m4(a5, x5[l], wl, bm);
+            }
+            __riscv_vse32_v_f32m4((float *) ((char *) dst->data + (j + 0)*dst->nb[1]) + i0, a0, bm);
+            __riscv_vse32_v_f32m4((float *) ((char *) dst->data + (j + 1)*dst->nb[1]) + i0, a1, bm);
+            __riscv_vse32_v_f32m4((float *) ((char *) dst->data + (j + 2)*dst->nb[1]) + i0, a2, bm);
+            __riscv_vse32_v_f32m4((float *) ((char *) dst->data + (j + 3)*dst->nb[1]) + i0, a3, bm);
+            __riscv_vse32_v_f32m4((float *) ((char *) dst->data + (j + 4)*dst->nb[1]) + i0, a4, bm);
+            __riscv_vse32_v_f32m4((float *) ((char *) dst->data + (j + 5)*dst->nb[1]) + i0, a5, bm);
+        }
+        for (; j < j1; j++) {
+            const float * x0 = (const float *) ((const char *) src1->data + j*src1->nb[1]);
+            vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, bm);
+            for (int64_t l = 0; l < k; l++) {
+                a0 = __riscv_vfmacc_vf_f32m4(a0, x0[l], WROW(l), bm);
+            }
+            __riscv_vse32_v_f32m4((float *) ((char *) dst->data + j*dst->nb[1]) + i0, a0, bm);
+        }
+#undef WROW
+    }
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1350,6 +1447,14 @@ void ggml_compute_forward_mul_mat(
         ggml_compute_forward_fwht(params, dst);
         return;
     }
+
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+    if (!params->use_ref && ggml_rv_bf16_kmajor_fits(src0, src1) && ggml_rv_bf16_kmajor_enabled()) {
+        ggml_compute_forward_mul_mat_bf16_kmajor(params, dst);
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+#endif
 
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
