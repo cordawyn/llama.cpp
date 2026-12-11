@@ -3694,7 +3694,8 @@ void ggml_cpu_fp16_to_fp32(const ggml_fp16_t * x, float * y, int64_t n) {
         _mm_storeu_ps(y + i, y_vec);
     }
 
-#elif defined(__riscv_v) && defined(__riscv_zvfhmin)
+#elif defined(__riscv_v) && (defined(__riscv_zvfhmin) || defined(__riscv_zvfh))
+    // GCC 15 defines __riscv_zvfh but not __riscv_zvfhmin for -march=..._zvfh, though Zvfh implies Zvfhmin
     // calculate step size
     const int epr = __riscv_vsetvlmax_e16m2();
     const int step = epr * 2;
