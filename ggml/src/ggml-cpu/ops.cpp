@@ -9595,6 +9595,186 @@ static void ggml_flash_attn_ext_reduce_partials(
     }
 }
 
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+// One-token flash attention over a bf16 cache, for RVV. GGML_RV_FA_DECODE=0 turns it off.
+static bool ggml_fa_rvv_decode_enabled() {
+    const char * e = getenv("GGML_RV_FA_DECODE");
+    return e == nullptr || atoi(e) != 0;
+}
+
+// Each thread takes a share of the KV columns (the mask's, or the row list's), for every query
+// head, four query heads of one KV head at a time. A tile of up to 64 kept rows is scored
+// against the four heads at once: K is read down its columns by indexed loads, so a score is a
+// vector of rows and needs no reduction. Then the tile's softmax (vector expf) and V, read once
+// per row for the four heads. bf16 widens to f32 by a shift; Q stays f32. Each thread writes
+// M, S and VKQ per head; the threads then combine them per head.
+static void ggml_compute_forward_flash_attn_ext_rvv_decode(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * v       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    const int64_t DK        = k->ne[0];
+    const int64_t DV        = v->ne[0];
+    const int64_t n_head    = q->ne[2];
+    const int64_t n_head_kv = k->ne[2];
+    const int64_t rk2       = n_head/n_head_kv;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float scale;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    const int64_t n_cols = kv_rows ? kv_rows->ne[0] : k->ne[1];
+    const int64_t chunk  = (n_cols + nth - 1)/nth;
+    const int64_t c0     = std::min<int64_t>(ith*chunk, n_cols);
+    const int64_t c1     = std::min<int64_t>(c0 + chunk, n_cols);
+
+    const ggml_fp16_t * mp   = mask    ? (const ggml_fp16_t *) mask->data    : nullptr;
+    const int32_t     * rows = kv_rows ? (const int32_t     *) kv_rows->data : nullptr;
+
+    const int64_t partial_size = 2 + DV;
+    float * partials = (float *) params->wdata + nth*(DK + 2*DV + CACHE_LINE_SIZE_F32);
+
+    constexpr int    NH   = 4;
+    constexpr size_t TMAX = 64;
+    const size_t tmax = std::min<size_t>(__riscv_vsetvlmax_e32m2(), TMAX);
+
+    uint32_t koff[TMAX], voff[TMAX];
+    float    mval[TMAX];
+    float    P[NH][TMAX];
+
+    for (int64_t g = 0; g < n_head_kv; g++) {
+        const char * kbase = (const char *) k->data + g*k->nb[2];
+        const char * vbase = (const char *) v->data + g*v->nb[2];
+        for (int64_t h0 = g*rk2; h0 < (g + 1)*rk2; h0 += NH) {
+            const float * qh[NH];
+            float       * O[NH];
+            float M[NH], S[NH], ms[NH];
+            for (int j = 0; j < NH; j++) {
+                qh[j] = (const float *) ((const char *) q->data + (h0 + j)*q->nb[2]);
+                O[j]  = partials + ((h0 + j)*nth + ith)*partial_size + 2;
+                M[j]  = -INFINITY;
+                S[j]  = 0.0f;
+                memset(O[j], 0, DV*sizeof(float));
+            }
+            int64_t ic = c0;
+            while (ic < c1) {
+                // the next tile of kept rows
+                size_t t = 0;
+                for (; ic < c1 && t < tmax; ic++) {
+                    const float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+                    if (mv == -INFINITY) {
+                        continue;
+                    }
+                    const int64_t r = rows ? rows[ic] : ic;
+                    if (r < 0) {
+                        continue;
+                    }
+                    koff[t] = (uint32_t) (r*k->nb[1]);
+                    voff[t] = (uint32_t) (r*v->nb[1]);
+                    mval[t] = mv;
+                    t++;
+                }
+                if (t == 0) {
+                    break;
+                }
+
+                // scores: four heads, a vector of rows each
+                const vuint32m2_t vk = __riscv_vle32_v_u32m2(koff, t);
+                vfloat32m2_t s0 = __riscv_vfmv_v_f_f32m2(0.0f, t);
+                vfloat32m2_t s1 = s0, s2 = s0, s3 = s0;
+                for (int64_t d = 0; d < DK; d++) {
+                    const vuint16m1_t kc = __riscv_vluxei32_v_u16m1((const uint16_t *) (kbase + 2*d), vk, t);
+                    const vfloat32m2_t kf = __riscv_vreinterpret_v_u32m2_f32m2(
+                        __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(kc, t), 16, t));
+                    s0 = __riscv_vfmacc_vf_f32m2(s0, qh[0][d], kf, t);
+                    s1 = __riscv_vfmacc_vf_f32m2(s1, qh[1][d], kf, t);
+                    s2 = __riscv_vfmacc_vf_f32m2(s2, qh[2][d], kf, t);
+                    s3 = __riscv_vfmacc_vf_f32m2(s3, qh[3][d], kf, t);
+                }
+                // the tile's softmax, online across tiles
+                const vfloat32m2_t mvv  = __riscv_vle32_v_f32m2(mval, t);
+                const vfloat32m1_t ninf = __riscv_vfmv_v_f_f32m1(-INFINITY, 1);
+                const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+                auto softmax = [&](vfloat32m2_t sj, int j) {
+                    sj = __riscv_vfmadd_vf_f32m2(sj, scale, mvv, t);
+                    const float mt = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m2_f32m1(sj, ninf, t));
+                    const float Mn = std::max(M[j], mt);
+                    ms[j] = expf(M[j] - Mn);
+                    const vfloat32m2_t p = ggml_v_expf_m2(__riscv_vfsub_vf_f32m2(sj, Mn, t), t);
+                    S[j] = S[j]*ms[j] + __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(p, zero, t));
+                    __riscv_vse32_v_f32m2(P[j], p, t);
+                    M[j] = Mn;
+                };
+                softmax(s0, 0);
+                softmax(s1, 1);
+                softmax(s2, 2);
+                softmax(s3, 3);
+
+                // VKQ = VKQ*ms + P·V, each V row read once for the four heads
+                for (int64_t d0 = 0; d0 < DV; ) {
+                    const size_t w = __riscv_vsetvl_e32m4(DV - d0);
+                    vfloat32m4_t o0 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(O[0] + d0, w), ms[0], w);
+                    vfloat32m4_t o1 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(O[1] + d0, w), ms[1], w);
+                    vfloat32m4_t o2 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(O[2] + d0, w), ms[2], w);
+                    vfloat32m4_t o3 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(O[3] + d0, w), ms[3], w);
+                    for (size_t r = 0; r < t; r++) {
+                        const vuint16m2_t vr = __riscv_vle16_v_u16m2((const uint16_t *) (vbase + voff[r]) + d0, w);
+                        const vfloat32m4_t vf = __riscv_vreinterpret_v_u32m4_f32m4(
+                            __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(vr, w), 16, w));
+                        o0 = __riscv_vfmacc_vf_f32m4(o0, P[0][r], vf, w);
+                        o1 = __riscv_vfmacc_vf_f32m4(o1, P[1][r], vf, w);
+                        o2 = __riscv_vfmacc_vf_f32m4(o2, P[2][r], vf, w);
+                        o3 = __riscv_vfmacc_vf_f32m4(o3, P[3][r], vf, w);
+                    }
+                    __riscv_vse32_v_f32m4(O[0] + d0, o0, w);
+                    __riscv_vse32_v_f32m4(O[1] + d0, o1, w);
+                    __riscv_vse32_v_f32m4(O[2] + d0, o2, w);
+                    __riscv_vse32_v_f32m4(O[3] + d0, o3, w);
+                    d0 += w;
+                }
+            }
+            for (int j = 0; j < NH; j++) {
+                O[j][-2] = M[j];
+                O[j][-1] = S[j];
+            }
+        }
+    }
+
+    ggml_barrier(params->threadpool);
+
+    // combine the threads' partials, a head per thread in turn
+    for (int64_t h = ith; h < n_head; h += nth) {
+        float * out = (float *) ((char *) dst->data + h*dst->nb[1]);
+        float Mf = -INFINITY;
+        float Sf = 0.0f;
+        memset(out, 0, DV*sizeof(float));
+        for (int c = 0; c < nth; c++) {
+            const float * pc = partials + (h*nth + c)*partial_size;
+            if (pc[1] == 0.0f) {
+                continue;
+            }
+            const float Mn = std::max(Mf, pc[0]);
+            const float so = expf(Mf - Mn);
+            const float sn = expf(pc[0] - Mn);
+            for (int64_t d = 0; d < DV; d++) {
+                out[d] = out[d]*so + pc[2 + d]*sn;
+            }
+            Sf = Sf*so + pc[1]*sn;
+            Mf = Mn;
+        }
+        if (Sf != 0.0f) {
+            ggml_vec_scale_f32(DV, out, 1.0f/Sf);
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -9644,6 +9824,26 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
+
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+    {
+        // one token over a bf16 cache: the RVV kernel above
+        float max_bias, softcap;
+        memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+        memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+        const ggml_tensor * mask = dst->src[3];
+        if (!use_ref && neq1 == 1 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
+            k->type == GGML_TYPE_BF16 && v->type == GGML_TYPE_BF16 && nek2 == nev2 &&
+            neq2 % nek2 == 0 && (neq2/nek2) % 4 == 0 &&
+            !dst->src[4] && !dst->src[6] && max_bias == 0.0f && softcap == 0.0f &&
+            (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1)) &&
+            (uint64_t) nek1*nbk1 < (1ull << 32) && (uint64_t) nev1*nbv1 < (1ull << 32) &&
+            ggml_fa_rvv_decode_enabled()) {
+            ggml_compute_forward_flash_attn_ext_rvv_decode(params, dst);
+            return;
+        }
+    }
+#endif
 
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = dst->src[5];
