@@ -34,6 +34,9 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #if defined(__gnu_linux__)
 #include <syscall.h>
 #endif
@@ -377,6 +380,14 @@ void * ggml_aligned_malloc(size_t size) {
         default:
             result = EFAULT;
             break;
+    }
+  #elif defined(__linux__)
+    // Buffers of 2 MiB or more go on transparent huge pages, which the kernel gives only on
+    // request when its THP mode is "madvise": fewer TLB misses, faster streaming reads.
+    const size_t huge = (size_t) 2 << 20;
+    int result = posix_memalign(&aligned_memory, size >= huge ? huge : (size_t) alignment, size);
+    if (result == 0 && size >= huge) {
+        (void) madvise(aligned_memory, size, MADV_HUGEPAGE); // advice only: no huge pages, no harm
     }
   #else
     int result = posix_memalign(&aligned_memory, alignment, size);
