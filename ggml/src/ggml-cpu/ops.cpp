@@ -9597,9 +9597,11 @@ static void ggml_flash_attn_ext_reduce_partials(
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
 // One-token flash attention over a bf16 cache, for RVV. GGML_RV_FA_DECODE=0 turns it off.
+// Off unless GGML_RV_FA_DECODE=1: on the BPI-SM10's A100s it took 146 ns a row and head
+// against the generic path's 90 (the indexed loads, most likely).
 static bool ggml_fa_rvv_decode_enabled() {
     const char * e = getenv("GGML_RV_FA_DECODE");
-    return e == nullptr || atoi(e) != 0;
+    return e != nullptr && atoi(e) != 0;
 }
 
 // Each thread takes a share of the KV columns (the mask's, or the row list's), for every query
