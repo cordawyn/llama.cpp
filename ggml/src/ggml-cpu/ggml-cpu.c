@@ -3255,6 +3255,76 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// GGML_OP_TIMES=1 times each op of the CPU graphs and prints a table at exit.
+// Graphs that decode one token are kept apart from the rest.
+// wall: thread 0's time from the previous barrier to this op's barrier.
+// busy: the time each thread spent in the op, summed over threads.
+#define GGML_OP_TIMES_N (GGML_OP_COUNT*GGML_TYPE_COUNT)
+
+static bool                ggml_op_times_on;
+static int                 ggml_op_times_nth;
+static atomic_uint_fast64_t ggml_op_times_busy[2][GGML_OP_TIMES_N];
+static uint64_t            ggml_op_times_wall[2][GGML_OP_TIMES_N];
+static uint64_t            ggml_op_times_calls[2][GGML_OP_TIMES_N];
+static uint64_t            ggml_op_times_graphs[2];
+static uint64_t            ggml_op_times_graph_us[2];
+
+static int ggml_op_times_key(const struct ggml_tensor * node) {
+    return node->op*GGML_TYPE_COUNT + (node->src[0] ? node->src[0]->type : 0);
+}
+
+// a graph decodes one token when its inp_pos holds one position (four with M-RoPE)
+static int ggml_op_times_class(const struct ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        for (int j = 0; j < GGML_MAX_SRC && cgraph->nodes[i]->src[j]; j++) {
+            const struct ggml_tensor * t = cgraph->nodes[i]->src[j];
+            if (strcmp(t->name, "inp_pos") == 0) {
+                return ggml_nelements(t) <= 4 ? 0 : 1;
+            }
+        }
+    }
+    return 1;
+}
+
+static void ggml_op_times_print(void) {
+    static const char * names[2] = { "single-token graphs", "other graphs" };
+    for (int c = 0; c < 2; c++) {
+        if (ggml_op_times_graphs[c] == 0) {
+            continue;
+        }
+        const double g = (double) ggml_op_times_graphs[c];
+        fprintf(stderr, "\nop times, %s: %" PRIu64 " graphs, %.2f ms a graph, %d threads\n",
+                names[c], ggml_op_times_graphs[c], ggml_op_times_graph_us[c]/g/1e3, ggml_op_times_nth);
+        fprintf(stderr, "%-22s %-6s %10s %10s %10s %6s\n", "op", "src0", "calls/gr", "wall ms/gr", "busy ms/gr", "eff");
+        for (;;) {
+            int best = -1;
+            for (int k = 0; k < GGML_OP_TIMES_N; k++) {
+                if (ggml_op_times_calls[c][k] && (best < 0 || ggml_op_times_wall[c][k] > ggml_op_times_wall[c][best])) {
+                    best = k;
+                }
+            }
+            if (best < 0) {
+                break;
+            }
+            const double wall = ggml_op_times_wall[c][best]/g/1e3;
+            const double busy = atomic_load(&ggml_op_times_busy[c][best])/g/1e3;
+            fprintf(stderr, "%-22s %-6s %10.1f %10.3f %10.3f %6.2f\n",
+                    ggml_op_name((enum ggml_op)(best/GGML_TYPE_COUNT)), ggml_type_name((enum ggml_type)(best%GGML_TYPE_COUNT)),
+                    ggml_op_times_calls[c][best]/g, wall, busy, wall > 0 ? busy/(wall*ggml_op_times_nth) : 0.0);
+            ggml_op_times_calls[c][best] = 0;
+        }
+    }
+}
+
+// called once, from ggml_cpu_init
+static void ggml_op_times_init(void) {
+    const char * e = getenv("GGML_OP_TIMES");
+    ggml_op_times_on = e && atoi(e);
+    if (ggml_op_times_on) {
+        atexit(ggml_op_times_print);
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3283,8 +3353,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    const bool op_times = ggml_op_times_on;
+    const int  op_times_cls = op_times ? ggml_op_times_class(cgraph) : 0;
+    const uint64_t op_times_start = op_times ? ggml_time_us() : 0;
+    uint64_t op_times_prev = op_times_start;
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
+        const uint64_t op_times_t0 = op_times ? ggml_time_us() : 0;
 
         if (ggml_op_is_empty(node->op)) {
             // skip NOPs
@@ -3310,9 +3386,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
+        const uint64_t op_times_t1 = op_times ? ggml_time_us() : 0;
+
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+
+        if (op_times) {
+            const int key = ggml_op_times_key(node);
+            atomic_fetch_add(&ggml_op_times_busy[op_times_cls][key], op_times_t1 - op_times_t0);
+            if (state->ith == 0) {
+                const uint64_t t = ggml_time_us();
+                ggml_op_times_wall[op_times_cls][key] += t - op_times_prev;
+                ggml_op_times_calls[op_times_cls][key]++;
+                op_times_prev = t;
+            }
+        }
+    }
+
+    if (op_times && state->ith == 0) {
+        ggml_op_times_graphs[op_times_cls]++;
+        ggml_op_times_graph_us[op_times_cls] += ggml_time_us() - op_times_start;
+        ggml_op_times_nth = params.nth;
     }
 
 #ifdef GGML_USE_OPENMP
@@ -4033,6 +4128,8 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+        ggml_op_times_init();
+
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);
