@@ -444,25 +444,42 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
             }
             uint8_t * b_col_zp = block_type_has_zp<BLOC_TYPE>() ? b_col : nullptr;
 
+            // Copy whole panels. The repack interleaves NB_COLS columns per k-block and pads the last
+            // panel to NB_COLS, so the first nb_real * row_stride_b bytes of a partial panel hold only
+            // its first k-blocks; the rest of b_col would keep the previous panel's weights.
             int64_t ni      = ith * NB_COLS;
             int64_t nb_real = std::min(gemm_n - ni, NB_COLS);
 
+            // The pair barrier counts two waits per round. Both threads of a pair must wait
+            // equally often, and a thread without a partner (odd nth) must not wait at all.
+            const bool has_partner = (ith ^ 1) < nth;
+            const auto pair_wait   = [&]() {
+                if (has_partner) {
+                    spine_barrier_wait(cur_barrier);
+                }
+            };
+            const auto col_rounds = [&](int64_t start) -> int64_t {
+                return start < gemm_n ? spacemit_kernels::div_round_up(gemm_n - start, NB_COLS * nth) : 0;
+            };
+            const int64_t my_rounds      = col_rounds(ni);
+            const int64_t partner_rounds = has_partner ? col_rounds((ith ^ 1) * NB_COLS) : 0;
+
             if (ith % 2 == 0 && nb_real > 0) {
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni * row_stride_b,
-                                                nb_real * row_stride_b);
+                                                per_nb_cols_wsize);
                 if (a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
             }
 
-            spine_barrier_wait(cur_barrier);
+            pair_wait();
 
             if (ith % 2 != 0 && nb_real > 0) {
                 if (a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
                 spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni * row_stride_b,
-                                                nb_real * row_stride_b);
+                                                per_nb_cols_wsize);
             }
 
             for (; ni < gemm_n; ni += NB_COLS * nth) {
@@ -471,7 +488,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 auto *  a_row_cur      = a_row;
 
                 if (ith % 2 != 0) {
-                    spine_barrier_wait(cur_barrier);
+                    pair_wait();
                 }
 
                 while (rows_remaining > 0) {
@@ -485,15 +502,22 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 }
 
                 if (ith % 2 == 0) {
-                    spine_barrier_wait(cur_barrier);
+                    pair_wait();
                 }
 
                 const int64_t next_ni = ni + NB_COLS * nth;
                 if (next_ni < gemm_n) {
                     nb_real = std::min(gemm_n - next_ni, NB_COLS);
                     spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + next_ni * row_stride_b,
-                                                    nb_real * row_stride_b);
+                                                    per_nb_cols_wsize);
                 }
+            }
+
+            // The pair's even thread starts NB_COLS columns earlier, so when gemm_n % (NB_COLS * nth)
+            // ends inside its block it has one round more than its partner (e.g. gemm_n = 260 at nth = 8).
+            // Match the partner's waits, or it spins in pair_wait() forever.
+            for (int64_t r = my_rounds; r < partner_rounds; r++) {
+                pair_wait();
             }
         } else {
             const int64_t task_count_m = spacemit_kernels::div_round_up(gemm_m, gemm_m_stride);
