@@ -9703,14 +9703,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        // the tiled path converts K and V tiles to F32, so BF16 works as well.
-        // A prompt's K/V row lists (Qwen4's QSA) come one per slice of 8 queries: partial tiles
-        // of 8 still beat the one-query path, which reads each list once per query.
+        // the tiled path converts K and V tiles to F32, so BF16 works as well
         bool use_tiled = !use_ref &&
                                (q->type == GGML_TYPE_F32 &&
                                 (kv_is_f32_or_f16 || k->type == GGML_TYPE_BF16) &&
                                 k->type == v->type &&
-                                neq1 >= (kv_rows ? 8 : Q_TILE_SZ));
+                                neq1 >= Q_TILE_SZ);
 #if defined(GGML_SIMD) && !defined(__x86_64__) && !defined(_M_X64)
 #if defined(__ARM_FEATURE_SVE)
         const int64_t f32_epr = svcntw();
