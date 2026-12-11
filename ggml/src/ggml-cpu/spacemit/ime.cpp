@@ -29,6 +29,7 @@
 #include <cstdio>  // for GGML_ASSERT
 #include <stdexcept>
 #include <thread>
+#include <vector>
 // clang-format off
 #if defined(__riscv)
 
@@ -70,6 +71,8 @@ extern void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 extern int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 }
 
+static size_t ggml_backend_cpu_riscv64_spacemit_nbytes(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor);
+
 namespace ggml::cpu::riscv64_spacemit {
 
 struct TLSContext {
@@ -80,6 +83,58 @@ struct TLSContext {
 };
 
 thread_local TLSContext tls_context;
+
+// Repacks a 3-D (MoE) weight one expert at a time, on GGML_SPACEMIT_REPACK_THREADS threads
+// (default: all CPUs; 1 keeps the serial repack). Ported from SpaceMIT's fork (#55), which
+// runs it on its own runtime. With ne[1] % 32 == 0 no row group straddles two experts, so
+// the bytes equal one serial call. dst_slab is the kernels' expert stride, not the
+// allocation / n_expert: Q4_1 and Q4_K allocate more than the layout uses. Returns false,
+// having written nothing, when the tensor does not qualify; the caller then repacks serially.
+template <typename Fn>
+static bool repack_experts_parallel(ggml_tensor * t, const void * data, size_t data_size, size_t dst_slab, const Fn & fn,
+                                    int & ret) {
+    const int64_t n_expert = t->ne[2] * t->ne[3];
+    if (n_expert < 2 || t->ne[1] % 32 != 0 || t->nb[3] != t->ne[2] * t->nb[2] ||
+        data_size != (size_t) n_expert * t->nb[2] ||
+        (size_t) n_expert * dst_slab > ::ggml_backend_cpu_riscv64_spacemit_nbytes(nullptr, t)) {
+        return false;
+    }
+    int64_t      n_threads = std::thread::hardware_concurrency();
+    const char * env       = getenv("GGML_SPACEMIT_REPACK_THREADS");
+    if (env != nullptr) {
+        n_threads = atoi(env);
+    }
+    n_threads = std::min(n_threads, n_expert);
+    if (n_threads < 2) {
+        return false;
+    }
+
+    const size_t         src_slab = t->nb[2];
+    std::atomic<int64_t> next{ 0 };
+    std::atomic<int>     err{ 0 };
+    const auto           work = [&]() {
+        for (int64_t e; (e = next.fetch_add(1)) < n_expert;) {
+            ggml_tensor view = *t;
+            view.ne[2]       = 1;
+            view.ne[3]       = 1;
+            view.data        = (char *) t->data + e * dst_slab;
+            const int r      = fn(&view, (const char *) data + e * src_slab, src_slab);
+            if (r != 0) {
+                err.store(r);
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int64_t i = 1; i < n_threads; ++i) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (auto & th : threads) {
+        th.join();
+    }
+    ret = err.load();
+    return true;
+}
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr size_t get_repacked_block_type_size() {
     if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K> || std::is_same_v<BLOC_TYPE, block_q8_0>) {
@@ -968,6 +1023,18 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
     int repack(ggml_tensor * t, const void * data, size_t data_size) override {
         GGML_LOG_DEBUG("%s: repack tensor %s with %s_%dx%d\n", __func__, t->name, ggml_type_name(t->type),
                        (int) NB_COLS, (int) INTER_SIZE);
+        // the expert stride the kernels use: ne01 * b_k_blks * repacked block size (forward_mul_mat_id)
+        const size_t dst_slab = (size_t) t->ne[1] * (size_t) ((t->ne[0] + INTER_SIZE - 1) / INTER_SIZE) *
+                                get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
+        int ret = 0;
+        if (repack_experts_parallel(
+                t, data, data_size, dst_slab,
+                [](ggml_tensor * v, const void * d, size_t n) {
+                    return ggml::cpu::riscv64_spacemit::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(v, d, n);
+                },
+                ret)) {
+            return ret;
+        }
         return ggml::cpu::riscv64_spacemit::repack<BLOC_TYPE, INTER_SIZE, NB_COLS>(t, data, data_size);
     }
 };
