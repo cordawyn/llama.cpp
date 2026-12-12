@@ -10325,11 +10325,14 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
-    // GGML_SSM_CONV_TILED=1: 16 channels at a time, each one's window read along its row and
-    // computed along the tokens into a tile, then each token's 16 outputs written as one line.
-    // The loop below steps through the channels for every token, d_conv - 1 + n_t floats apart.
-    const char * tiled_env = getenv("GGML_SSM_CONV_TILED");  // read each call, so a test can switch it
-    if (tiled_env != nullptr && atoi(tiled_env) != 0) {
+    // Batches of 16 tokens or more go 16 channels at a time, each one's window read along its row
+    // and computed along the tokens into a tile, then each token's 16 outputs written as one
+    // line; the loop below steps through the channels for every token, d_conv - 1 + n_t floats
+    // apart (on the BPI-SM10, 8192 channels and 512 tokens: 11.2 ms against 33.0; one token:
+    // 0.089 against 0.047). GGML_SSM_CONV_TILED=1 or 0 forces either, read each call for tests.
+    const char * tiled_env = getenv("GGML_SSM_CONV_TILED");
+    const bool   tiled     = tiled_env != nullptr ? atoi(tiled_env) != 0 : n_t >= 16;
+    if (tiled) {
         constexpr int CB = 16;                               // channels a tile
         constexpr int TB = 256;                              // tokens a tile
         float         tile[CB][TB];
