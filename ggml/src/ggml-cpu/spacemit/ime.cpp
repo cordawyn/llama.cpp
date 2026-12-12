@@ -1609,9 +1609,12 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
         }
         ggml_barrier(params->threadpool);
 
-        // blocks of 2 token groups by 4 panels, a contiguous range of them a thread, panel-major
-        const int64_t pb    = (np + 3) / 4;
+        // blocks of 2 token groups by 4 panels, a contiguous range of them a thread, panel-major.
+        // Too few blocks to keep the threads streaming the weights (one token: 9 for 260 rows),
+        // and a block takes one panel: the kernel then repeats it, computing the same tile 4 times.
         const int64_t gb    = (ng + 1) / 2;
+        const int64_t ppb   = (np + 3) / 4 * gb >= 4 * nth ? 4 : 1;  // panels a block
+        const int64_t pb    = (np + ppb - 1) / ppb;
         const int64_t total = pb * gb;
         const int64_t b0    = total * ith / nth;
         const int64_t b1    = total * (ith + 1) / nth;
@@ -1624,17 +1627,17 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
                                                        __riscv_vsll_vx_u32m1(col, 2, vl32), vl32);
         alignas(64) float c[8 * 64];
         for (int64_t blk = b0; blk < b1; blk++) {
-            const int64_t    p0 = (blk / gb) * 4;
+            const int64_t    p0 = (blk / gb) * ppb;
             const int64_t    g0 = (blk % gb) * 2;
             const uint16_t * a0 = at + g0 * 8 * k, *a1 = g0 + 1 < ng ? a0 + 8 * k : a0;
             const uint16_t * b[4];
             for (int q = 0; q < 4; q++) {
-                b[q] = wt + std::min(p0 + q, np - 1) * 8 * k;
+                b[q] = wt + std::min(p0 + std::min<int64_t>(q, ppb - 1), np - 1) * 8 * k;
             }
             spacemit_kernels::ime2::fp16_gemm_kernel_g2p4(a0, a1, b, k8, c);
             for (int gi = 0; gi < 2 && g0 + gi < ng; gi++) {
                 const int64_t t0 = (g0 + gi) * 8;
-                for (int q = 0; q < 4 && p0 + q < np; q++) {
+                for (int q = 0; q < ppb && p0 + q < np; q++) {
                     const int64_t r0   = (p0 + q) * 8;
                     const float * tile = c + (gi * 4 + q) * 64;
                     if (t0 + 8 <= n && r0 + 8 <= m) {
