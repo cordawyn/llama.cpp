@@ -156,6 +156,12 @@ size_t gemm_kernel_i8i8(size_t          blk_len,
                         size_t          k_blks,
                         size_t          ldc);
 
+// fp16 products on vfwmadot's 8x8x8 tile, for bf16 weights converted at load. A holds 2 groups
+// of 8 tokens and B 4 panels of 8 weight rows, each as k8 tiles of 128 B (8 rows of 8 fp16, the
+// rows' k-step contiguous). C gets the 8 raw f32 tiles, 64 floats each, tile (g, p) at
+// c + (g * 4 + p) * 64, row-major by token. A missing group or panel may repeat another's pointer.
+void fp16_gemm_kernel_g2p4(const uint16_t * a0, const uint16_t * a1, const uint16_t * const b[4], size_t k8, float * c);
+
 // 8 tokens a call for q4 weights with zero points, A an 8-token tile of 320 B a k-block:
 // [f32 scale * 8] [f32 sum * 8] [low u4 nibbles] [high s4 nibbles], each 8 rows of 16 B.
 void moe_r8_gemm_kernel_i8i4(size_t          blk_len,
