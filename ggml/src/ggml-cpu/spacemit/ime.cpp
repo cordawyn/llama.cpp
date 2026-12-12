@@ -136,6 +136,33 @@ static bool repack_experts_parallel(ggml_tensor * t, const void * data, size_t d
     return true;
 }
 
+// The IME2 kernels store whole vectors of 32 floats (VLEN 1024, e32, m1) whatever count_n is, so a
+// partial last panel (an output size not a multiple of 32, as Qwen4's 260) wrote 28 floats past each
+// row: into the next row's first columns, and past the end of the output. The full panels go to the
+// kernel as they are; a partial one is computed into a 32-wide tile and only its columns copied.
+static size_t ime_gemm(const spacemit_kernels::gemm_kernel_quantize_def & kernel, size_t row_stride_b, size_t blk_len,
+                       const uint8_t * a, const uint8_t * b, const uint8_t * b_zp, float * c, size_t count_m,
+                       size_t count_n, size_t k_blks, size_t ldc) {
+    constexpr size_t panel  = 32;
+    const size_t     n_full = count_n / panel * panel;
+    size_t           rows   = 0;
+    if (n_full > 0) {
+        rows = kernel(blk_len, a, b, b_zp, c, count_m, n_full, k_blks, ldc);
+    }
+    const size_t n_tail = count_n - n_full;
+    if (n_tail > 0) {
+        alignas(64) float tile[8 * panel];  // the kernels handle at most 4 rows a call
+        const uint8_t *   b_tail  = b + n_full * row_stride_b;
+        const uint8_t *   zp_tail = b_zp == b ? b_tail : b_zp;
+        rows = kernel(blk_len, a, b_tail, zp_tail, tile, count_m, n_tail, k_blks, panel);
+        GGML_ASSERT(rows <= 8);
+        for (size_t r = 0; r < rows; r++) {
+            memcpy(c + r * ldc + n_full, tile + r * panel, n_tail * sizeof(float));
+        }
+    }
+    return rows;
+}
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr size_t get_repacked_block_type_size() {
     if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K> || std::is_same_v<BLOC_TYPE, block_q8_0>) {
         return sizeof(block_q8_0);
@@ -480,7 +507,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                     int32_t rows_remaining = m_row_real;
 
                     while (rows_remaining > 0) {
-                        auto rows_handled = gemm_kernel(b_blk_len, a_row_ptr, b_col, b_col_zp, c_blk, rows_remaining,
+                        auto rows_handled = ime_gemm(gemm_kernel, row_stride_b, b_blk_len, a_row_ptr, b_col, b_col_zp, c_blk, rows_remaining,
                                                         n_blk_real, b_k_blks, gemm_n);
 
                         c_blk += rows_handled * gemm_n;
@@ -547,7 +574,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 }
 
                 while (rows_remaining > 0) {
-                    auto rows_handled = gemm_kernel(b_blk_len, a_row_cur, b_col, b_col_zp, c_blk, rows_remaining,
+                    auto rows_handled = ime_gemm(gemm_kernel, row_stride_b, b_blk_len, a_row_cur, b_col, b_col_zp, c_blk, rows_remaining,
                                                     nb_real, b_k_blks, gemm_n);
 
                     c_blk += rows_handled * gemm_n;
@@ -611,7 +638,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                     uint8_t * b_col_zp_cur = b_col_zp;
 
                     while (rows_remaining > 0) {
-                        auto rows_handled = gemm_kernel(b_blk_len, a_row, b_col_cur, b_col_zp_cur, c_blk,
+                        auto rows_handled = ime_gemm(gemm_kernel, row_stride_b, b_blk_len, a_row, b_col_cur, b_col_zp_cur, c_blk,
                                                         rows_remaining, n_blk_real, b_k_blks, gemm_n);
 
                         c_blk += rows_handled * gemm_n;
@@ -864,7 +891,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                         spine_barrier_wait(cur_barrier);
                     }
 
-                    gemm_kernel(b_blk_len, a_row, b_col, b_col_zp, c_blk + ni, 1, nb_real, b_k_blks, ne01);
+                    ime_gemm(gemm_kernel, row_stride_b, b_blk_len, a_row, b_col, b_col_zp, c_blk + ni, 1, nb_real, b_k_blks, ne01);
 
                     if (ith % 2 == 0) {
                         spine_barrier_wait(cur_barrier);
@@ -963,7 +990,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                         for (; iir1 < (ir1 + quant_a_tile_size); iir1++, quant_a_tile_buffer += nbw1) {
                             mmid_row_mapping row_mapping_0 = MMID_MATRIX_ROW(cur_a, iir1);
 
-                            gemm_kernel(
+                            ime_gemm(gemm_kernel, row_stride_b,
                                 b_blk_len, quant_a_tile_buffer, src0_cur, b_col_zp,
                                 (float *) ((char *) dst->data + (row_mapping_0.i1 * nb1 + row_mapping_0.i2 * nb2)) +
                                     src0_cur_start,
@@ -1010,7 +1037,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
                         auto * src1_col = quant_a_buffer + (i11 * nbw1 + i12 * nbw2);
 
-                        gemm_kernel(b_blk_len, src1_col, src0_cur, b_col_zp,
+                        ime_gemm(gemm_kernel, row_stride_b, b_blk_len, src1_col, src0_cur, b_col_zp,
                                     (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, 1,
                                     src0_cur_end - src0_cur_start, b_k_blks, ne01);
                     }
