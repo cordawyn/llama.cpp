@@ -3374,6 +3374,56 @@ static uint64_t            ggml_op_times_calls[2][GGML_OP_TIMES_N];
 static uint64_t            ggml_op_times_graphs[2];
 static uint64_t            ggml_op_times_graph_us[2];
 
+// The matrix products again, by weight: its name without the layer ("blk.N."), type and shape.
+#define GGML_OP_TIMES_W 128
+
+struct ggml_op_times_weight {
+    char     name[64];
+    int      type;
+    int64_t  k, m;
+    uint64_t calls, wall_us;
+    double   macs, cols;  // multiply-adds; activation columns, each expert's counted
+};
+
+static struct ggml_op_times_weight ggml_op_times_w[2][GGML_OP_TIMES_W];
+
+// thread 0 only
+static void ggml_op_times_weight_add(int cls, const struct ggml_tensor * node, uint64_t wall_us) {
+    if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+        return;
+    }
+    const struct ggml_tensor * w = node->src[0];
+    const char * name = w->name;
+    if (strncmp(name, "blk.", 4) == 0) {
+        const char * p = name + 4;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == '.') name = p + 1;
+    }
+    double cols;
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        const struct ggml_tensor * ids = node->src[2];
+        cols = (double) ids->ne[0]*ids->ne[1];
+    } else {
+        cols = (double) node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3];
+    }
+    for (int i = 0; i < GGML_OP_TIMES_W; i++) {
+        struct ggml_op_times_weight * e = &ggml_op_times_w[cls][i];
+        if (e->calls == 0) {
+            snprintf(e->name, sizeof(e->name), "%s", name);
+            e->type = w->type;
+            e->k    = w->ne[0];
+            e->m    = w->ne[1];
+        } else if (strcmp(e->name, name) != 0 || e->type != (int) w->type || e->k != w->ne[0] || e->m != w->ne[1]) {
+            continue;
+        }
+        e->calls++;
+        e->wall_us += wall_us;
+        e->cols    += cols;
+        e->macs    += cols*w->ne[0]*w->ne[1];
+        return;
+    }
+}
+
 static int ggml_op_times_key(const struct ggml_tensor * node) {
     return node->op*GGML_TYPE_COUNT + (node->src[0] ? node->src[0]->type : 0);
 }
@@ -3417,6 +3467,24 @@ static void ggml_op_times_print(void) {
                     ggml_op_name((enum ggml_op)(best/GGML_TYPE_COUNT)), ggml_type_name((enum ggml_type)(best%GGML_TYPE_COUNT)),
                     ggml_op_times_calls[c][best]/g, wall, busy, wall > 0 ? busy/(wall*ggml_op_times_nth) : 0.0);
             ggml_op_times_calls[c][best] = 0;
+        }
+        fprintf(stderr, "\nmatrix products by weight, %s\n", names[c]);
+        fprintf(stderr, "%-32s %-6s %6s %7s %8s %9s %10s %8s\n", "weight", "type", "k", "m", "calls/gr", "cols/call", "wall ms/gr", "GOP/s");
+        for (;;) {
+            struct ggml_op_times_weight * best = NULL;
+            for (int i = 0; i < GGML_OP_TIMES_W && ggml_op_times_w[c][i].calls; i++) {
+                struct ggml_op_times_weight * e = &ggml_op_times_w[c][i];
+                if (e->wall_us && (best == NULL || e->wall_us > best->wall_us)) {
+                    best = e;
+                }
+            }
+            if (best == NULL) {
+                break;
+            }
+            fprintf(stderr, "%-32s %-6s %6" PRId64 " %7" PRId64 " %8.1f %9.1f %10.3f %8.1f\n",
+                    best->name, ggml_type_name((enum ggml_type) best->type), best->k, best->m,
+                    best->calls/g, best->cols/best->calls, best->wall_us/g/1e3, 2.0*best->macs/best->wall_us*1e-3);
+            best->wall_us = 0;
         }
     }
 }
@@ -3504,6 +3572,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 const uint64_t t = ggml_time_us();
                 ggml_op_times_wall[op_times_cls][key] += t - op_times_prev;
                 ggml_op_times_calls[op_times_cls][key]++;
+                ggml_op_times_weight_add(op_times_cls, node, t - op_times_prev);
                 op_times_prev = t;
             }
         }
