@@ -6167,5 +6167,53 @@ size_t moe_m2_gemm_kernel_i8i5(size_t           blk_len,
     return 2;
 }
 
+// vfwmadot vd, A, B: vd,vd+1 += A (8 tokens x 8 k) * transpose(B (8 rows x 8 k)), f32, summed
+// exactly and rounded once. Each k-step loads 2 A and 4 B tiles for 8 products.
+void fp16_gemm_kernel_g2p4(const uint16_t *       a0,
+                           const uint16_t *       a1,
+                           const uint16_t * const b[4],
+                           size_t                 k8,
+                           float *                c) {
+    const uint16_t *b0 = b[0], *b1 = b[1], *b2 = b[2], *b3 = b[3];
+    asm volatile(
+        "vsetvli        t0, x0, e32, m8         \n\t"
+        "vxor.vv        v16, v16, v16           \n\t"
+        "vxor.vv        v24, v24, v24           \n\t"
+        "vsetvli        t0, x0, e16, m1         \n\t"
+        "beqz           %[K], 2f                \n\t"
+        "1:                                     \n\t"
+        "vle16.v        v0, (%[A0])             \n\t"
+        "vle16.v        v2, (%[B0])             \n\t"
+        "vle16.v        v3, (%[B1])             \n\t"
+        "vle16.v        v1, (%[A1])             \n\t"
+        "vle16.v        v4, (%[B2])             \n\t"
+        "vle16.v        v5, (%[B3])             \n\t"
+        "addi           %[A0], %[A0], 128       \n\t"
+        "addi           %[A1], %[A1], 128       \n\t"
+        "addi           %[B0], %[B0], 128       \n\t"
+        "addi           %[B1], %[B1], 128       \n\t"
+        "addi           %[B2], %[B2], 128       \n\t"
+        "addi           %[B3], %[B3], 128       \n\t"
+        "addi           %[K], %[K], -1          \n\t"
+        "vfwmadot       v16, v0, v2, fp16       \n\t"
+        "vfwmadot       v18, v0, v3, fp16       \n\t"
+        "vfwmadot       v24, v1, v2, fp16       \n\t"
+        "vfwmadot       v26, v1, v3, fp16       \n\t"
+        "vfwmadot       v20, v0, v4, fp16       \n\t"
+        "vfwmadot       v22, v0, v5, fp16       \n\t"
+        "vfwmadot       v28, v1, v4, fp16       \n\t"
+        "vfwmadot       v30, v1, v5, fp16       \n\t"
+        "bnez           %[K], 1b                \n\t"
+        "2:                                     \n\t"
+        "vsetvli        t0, x0, e32, m8         \n\t"
+        "vse32.v        v16, (%[C])             \n\t"
+        "addi           t1, %[C], 1024          \n\t"
+        "vse32.v        v24, (t1)               \n\t"
+        : [A0] "+r"(a0), [A1] "+r"(a1), [B0] "+r"(b0), [B1] "+r"(b1), [B2] "+r"(b2), [B3] "+r"(b3), [K] "+r"(k8)
+        : [C] "r"(c)
+        : "t0", "t1", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v16", "v17", "v18", "v19", "v20", "v21", "v22",
+          "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+}
+
 }  // namespace ime2
 }  // namespace spacemit_kernels

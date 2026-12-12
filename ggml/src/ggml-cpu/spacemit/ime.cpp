@@ -1512,6 +1512,188 @@ class tensor_traits_common : public tensor_traits_base {
     }
 };
 
+// bf16 weights as fp16 for vfwmadot (GGML_SPACEMIT_BF16=1 when the weights load; IME2 only).
+// Each weight row is scaled by the power of two that puts its largest magnitude in [2^14, 2^15):
+// bf16's 8-bit significand fits fp16's 11, so the conversion is exact, and only values more than
+// 2^29 below the row's largest leave fp16's normal range (vfwmadot flushes subnormals). Each
+// token's activations are scaled the same way and rounded to fp16: 11 bits, where the generic
+// path's bf16 keeps 8. Layout: panels of 8 rows (the last padded with zeros), each k/8 tiles of
+// 128 B, 8 rows of 8 fp16; then one f32 a padded row, the factor that undoes its scale.
+static bool bf16_ime_enabled() {
+    const char * e = getenv("GGML_SPACEMIT_BF16");
+    return e != nullptr && atoi(e) != 0;
+}
+
+static int64_t bf16_ime_rows_pad(const ggml_tensor * t) {
+    return (t->ne[1] + 7) / 8 * 8;
+}
+
+// s with amax * 2^s in [2^14, 2^15); 0 for zero, infinite or NaN amax
+static int bf16_ime_shift(float amax) {
+    if (!(amax > 0) || !std::isfinite(amax)) {
+        return 0;
+    }
+    int e;
+    std::frexp(amax, &e);  // amax in [2^(e-1), 2^e)
+    return std::clamp(15 - e, -100, 100);
+}
+
+class tensor_traits_bf16_fp16 : public tensor_traits_base {
+    bool work_size(int /* n_threads */, const ggml_tensor * op, size_t & size) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        const int64_t k = op->src[0]->ne[0];
+        const int64_t g = (ggml_nrows(op->src[1]) + 7) / 8;
+        size            = g * 8 * k * sizeof(uint16_t) + g * 8 * sizeof(float) + 64;
+        return true;
+    }
+
+    bool compute_forward(ggml_compute_params * params, ggml_tensor * op) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        const ggml_tensor * w   = op->src[0];
+        const ggml_tensor * x   = op->src[1];
+        const int           ith = params->ith;
+        const int           nth = params->nth;
+        const int64_t       k   = w->ne[0];
+        const int64_t       m   = w->ne[1];
+        const int64_t       mp  = bf16_ime_rows_pad(w);
+        const int64_t       np  = mp / 8;       // weight panels
+        const int64_t       n   = ggml_nrows(x);
+        const int64_t       ng  = (n + 7) / 8;  // token groups
+        const int64_t       k8  = k / 8;
+
+        auto *       at  = reinterpret_cast<uint16_t *>(GGML_PAD(reinterpret_cast<uintptr_t>(params->wdata), 64));
+        float *      fx  = reinterpret_cast<float *>(at + ng * 8 * k);
+        const auto * wt  = static_cast<const uint16_t *>(w->data);
+        const auto * fw  = reinterpret_cast<const float *>(wt + mp * k);
+        char *       dst = static_cast<char *>(op->data);
+        const size_t nb1 = op->nb[1];
+
+        // activations to fp16 tiles, a token at a time
+        std::vector<uint16_t> row(k);
+        for (int64_t t = ith; t < ng * 8; t += nth) {
+            uint16_t * g = at + (t / 8) * 8 * k + (t % 8) * 8;
+            if (t >= n) {
+                for (int64_t b = 0; b < k8; b++) {
+                    memset(g + b * 64, 0, 16);
+                }
+                fx[t] = 0;
+                continue;
+            }
+            const int64_t i11 = t % x->ne[1], i12 = (t / x->ne[1]) % x->ne[2], i13 = t / (x->ne[1] * x->ne[2]);
+            const float * xr = reinterpret_cast<const float *>(static_cast<const char *>(x->data) + i11 * x->nb[1] +
+                                                               i12 * x->nb[2] + i13 * x->nb[3]);
+            vfloat32m1_t  mx = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+            for (int64_t l = 0; l < k;) {
+                const size_t vl = __riscv_vsetvl_e32m8(k - l);
+                mx = __riscv_vfredmax_vs_f32m8_f32m1(__riscv_vfabs_v_f32m8(__riscv_vle32_v_f32m8(xr + l, vl), vl), mx,
+                                                     vl);
+                l += vl;
+            }
+            const int   sh = bf16_ime_shift(__riscv_vfmv_f_s_f32m1_f32(mx));
+            const float sc = std::ldexp(1.0f, sh);
+            for (int64_t l = 0; l < k;) {
+                const size_t vl = __riscv_vsetvl_e32m8(k - l);
+                vfloat32m8_t v  = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(xr + l, vl), sc, vl);
+                __riscv_vse16_v_f16m4(reinterpret_cast<_Float16 *>(row.data() + l), __riscv_vfncvt_f_f_w_f16m4(v, vl),
+                                      vl);
+                l += vl;
+            }
+            for (int64_t b = 0; b < k8; b++) {
+                memcpy(g + b * 64, row.data() + b * 8, 16);
+            }
+            fx[t] = std::ldexp(1.0f, -sh);
+        }
+        ggml_barrier(params->threadpool);
+
+        // blocks of 2 token groups by 4 panels, a contiguous range of them a thread, panel-major
+        const int64_t pb    = (np + 3) / 4;
+        const int64_t gb    = (ng + 1) / 2;
+        const int64_t total = pb * gb;
+        const int64_t b0    = total * ith / nth;
+        const int64_t b1    = total * (ith + 1) / nth;
+
+        const size_t      vl32 = 32;
+        vuint32m1_t       j    = __riscv_vid_v_u32m1(vl32);
+        const vuint32m1_t col  = __riscv_vand_vx_u32m1(j, 7, vl32);  // row of the weights
+        const vuint32m1_t tok  = __riscv_vsrl_vx_u32m1(j, 3, vl32);  // token, 0-3
+        const vuint32m1_t off  = __riscv_vadd_vv_u32m1(__riscv_vmul_vx_u32m1(tok, (uint32_t) nb1, vl32),
+                                                       __riscv_vsll_vx_u32m1(col, 2, vl32), vl32);
+        alignas(64) float c[8 * 64];
+        for (int64_t blk = b0; blk < b1; blk++) {
+            const int64_t    p0 = (blk / gb) * 4;
+            const int64_t    g0 = (blk % gb) * 2;
+            const uint16_t * a0 = at + g0 * 8 * k, *a1 = g0 + 1 < ng ? a0 + 8 * k : a0;
+            const uint16_t * b[4];
+            for (int q = 0; q < 4; q++) {
+                b[q] = wt + std::min(p0 + q, np - 1) * 8 * k;
+            }
+            spacemit_kernels::ime2::fp16_gemm_kernel_g2p4(a0, a1, b, k8, c);
+            for (int gi = 0; gi < 2 && g0 + gi < ng; gi++) {
+                const int64_t t0 = (g0 + gi) * 8;
+                for (int q = 0; q < 4 && p0 + q < np; q++) {
+                    const int64_t r0   = (p0 + q) * 8;
+                    const float * tile = c + (gi * 4 + q) * 64;
+                    if (t0 + 8 <= n && r0 + 8 <= m) {
+                        const vfloat32m1_t wv = __riscv_vrgather_vv_f32m1(__riscv_vle32_v_f32m1(fw + r0, 8), col, vl32);
+                        for (int h = 0; h < 2; h++) {
+                            const vfloat32m1_t tv =
+                                __riscv_vrgather_vv_f32m1(__riscv_vle32_v_f32m1(fx + t0 + 4 * h, 4), tok, vl32);
+                            vfloat32m1_t v = __riscv_vle32_v_f32m1(tile + 32 * h, vl32);
+                            v              = __riscv_vfmul_vv_f32m1(__riscv_vfmul_vv_f32m1(v, wv, vl32), tv, vl32);
+                            __riscv_vsuxei32_v_f32m1(
+                                reinterpret_cast<float *>(dst + (t0 + 4 * h) * nb1 + r0 * sizeof(float)), off, v, vl32);
+                        }
+                    } else {
+                        for (int64_t i = 0; i < 8 && t0 + i < n; i++) {
+                            float * d = reinterpret_cast<float *>(dst + (t0 + i) * nb1);
+                            for (int64_t jj = 0; jj < 8 && r0 + jj < m; jj++) {
+                                d[r0 + jj] = tile[i * 8 + jj] * fw[r0 + jj] * fx[t0 + i];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    int repack(ggml_tensor * t, const void * data, size_t data_size) override {
+        const int64_t k  = t->ne[0];
+        const int64_t m  = t->ne[1];
+        const int64_t mp = bf16_ime_rows_pad(t);
+        GGML_ASSERT(data_size == (size_t) (k * m) * sizeof(ggml_bf16_t));
+        auto *       wt  = static_cast<uint16_t *>(t->data);
+        auto *       fw  = reinterpret_cast<float *>(wt + mp * k);
+        const auto * src = static_cast<const ggml_bf16_t *>(data);
+        for (int64_t r = 0; r < mp; r++) {
+            uint16_t * pd = wt + (r / 8) * 8 * k + (r % 8) * 8;
+            if (r >= m) {
+                for (int64_t b = 0; b < k / 8; b++) {
+                    memset(pd + b * 64, 0, 16);
+                }
+                fw[r] = 0;
+                continue;
+            }
+            const ggml_bf16_t * sr   = src + r * k;
+            float               amax = 0;
+            for (int64_t l = 0; l < k; l++) {
+                amax = std::fmax(amax, std::fabs(GGML_BF16_TO_FP32(sr[l])));
+            }
+            const int   sh = bf16_ime_shift(amax);
+            const float sc = std::ldexp(1.0f, sh);
+            for (int64_t l = 0; l < k; l++) {
+                pd[(l / 8) * 64 + l % 8] = GGML_CPU_FP32_TO_FP16(GGML_BF16_TO_FP32(sr[l]) * sc);
+            }
+            fw[r] = std::ldexp(1.0f, -sh);
+        }
+        return 0;
+    }
+};
+
 // Impl By IME1
 static const tensor_traits<block_q4_0, 32, 16>  q4_0_16x32_q8_0;
 static const tensor_traits<block_q4_1, 32, 16>  q4_1_16x32_q8_0;
@@ -1533,6 +1715,8 @@ static const tensor_traits<block_q5_1, 32, 32>  q5_1_32x32_q8_0;
 static const tensor_traits<block_q5_0, 32, 32>  q5_0_32x32_q8_0;
 // Impl By RVV
 static const tensor_traits_common               rvv_impl;
+// Impl By IME2's vfwmadot
+static const tensor_traits_bf16_fp16            bf16_fp16_ime;
 
 }  // namespace ggml::cpu::riscv64_spacemit
 
@@ -1672,6 +1856,16 @@ static const ggml::cpu::tensor_traits * ggml_riscv64_spacemit_get_optimal_repack
 #endif
             }
             break;
+        case GGML_TYPE_BF16:
+            {
+#if defined(RISCV64_SPACEMIT_IME2)
+                if (ggml_n_dims(cur) == 2 && cur->ne[0] % 8 == 0 && ggml::cpu::riscv64_spacemit::bf16_ime_enabled() &&
+                    ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2) {
+                    return &ggml::cpu::riscv64_spacemit::bf16_fp16_ime;
+                }
+#endif
+            }
+            break;
         default:
             break;
     }
@@ -1800,6 +1994,12 @@ static size_t ggml_backend_cpu_riscv64_spacemit_nbytes(ggml_backend_buffer_type_
         return total;
     };
 
+    if (tensor->type == GGML_TYPE_BF16 && ggml_riscv64_spacemit_get_optimal_repack_type(tensor)) {
+        // fp16 panels of 8 rows and a factor a row (tensor_traits_bf16_fp16)
+        const size_t rows = (tensor->ne[1] + 7) / 8 * 8;
+        return rows * tensor->ne[0] * sizeof(uint16_t) + rows * sizeof(float);
+    }
+
     const size_t blck_size = ggml_blck_size(tensor->type);
     if (blck_size == 1) {
         return plain_nbytes();
@@ -1878,6 +2078,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
                     }
                     if (op->src[0]->type == GGML_TYPE_MXFP4 && !ggml_is_contiguous(op->src[1])) {
                         return false;
+                    }
+                    if (op->src[0]->type == GGML_TYPE_BF16 && op->src[1]->nb[0] != sizeof(float)) {
+                        return false;  // tensor_traits_bf16_fp16 reads each token's row as a vector
                     }
                     if (op->src[1]->type == GGML_TYPE_F32) {
                         return true;
