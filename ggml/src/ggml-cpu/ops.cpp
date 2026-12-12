@@ -10325,6 +10325,49 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+    // GGML_SSM_CONV_TILED=1: 16 channels at a time, each one's window read along its row and
+    // computed along the tokens into a tile, then each token's 16 outputs written as one line.
+    // The loop below steps through the channels for every token, d_conv - 1 + n_t floats apart.
+    const char * tiled_env = getenv("GGML_SSM_CONV_TILED");  // read each call, so a test can switch it
+    if (tiled_env != nullptr && atoi(tiled_env) != 0) {
+        constexpr int CB = 16;                               // channels a tile
+        constexpr int TB = 256;                              // tokens a tile
+        float         tile[CB][TB];
+        for (int i3 = 0; i3 < n_s; ++i3) {
+            for (int c0 = ir0; c0 < ir1; c0 += CB) {
+                const int cn = MIN(CB, ir1 - c0);
+                for (int t0 = 0; t0 < n_t; t0 += TB) {
+                    const int tn = MIN(TB, n_t - t0);
+                    for (int ci = 0; ci < cn; ++ci) {
+                        const float * s =
+                            (const float *) ((const char *) src0->data + (c0 + ci) * src0->nb[1] + i3 * src0->nb[2]) +
+                            t0;
+                        const float * c = (const float *) ((const char *) src1->data + (c0 + ci) * src1->nb[1]);
+                        float *       o = tile[ci];
+                        for (int t = 0; t < tn; ++t) {
+                            o[t] = 0.0f;
+                        }
+                        // the same sum, in the same order, as the loop below
+                        for (int i0 = 0; i0 < nc; ++i0) {
+                            const float w = c[i0];
+                            for (int t = 0; t < tn; ++t) {
+                                o[t] += s[t + i0] * w;
+                            }
+                        }
+                    }
+                    for (int t = 0; t < tn; ++t) {
+                        float * x =
+                            (float *) ((char *) dst->data + c0 * dst->nb[0] + (t0 + t) * dst->nb[1] + i3 * dst->nb[2]);
+                        for (int ci = 0; ci < cn; ++ci) {
+                            x[ci] = tile[ci][t];
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
