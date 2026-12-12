@@ -156,6 +156,18 @@ size_t gemm_kernel_i8i8(size_t          blk_len,
                         size_t          k_blks,
                         size_t          ldc);
 
+// 8 rows a call where count_m allows: A's groups of 8 rows in 320 B a k-block,
+// [f32 * 8] [s16 * 8] [16 B padding] [int8 * 32 * 8]; a group of fewer as gemm_kernel_i8i8 takes it.
+size_t gemm_kernel_i8i8_r8(size_t          blk_len,
+                           const uint8_t * quant_a_ptr,
+                           const uint8_t * quant_b_data,
+                           const uint8_t * quant_b_zp,
+                           float *         c_ptr,
+                           size_t          count_m,
+                           size_t          count_n,
+                           size_t          k_blks,
+                           size_t          ldc);
+
 size_t gemm_kernel_i8mxfp4(size_t          blk_len,
                            const uint8_t * quant_a_ptr,
                            const uint8_t * quant_b_data,

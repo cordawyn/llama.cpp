@@ -5102,6 +5102,152 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
     }
 }
 
+// 8 rows a pass: vmadot's whole 8-row tile, where the m4 kernel above fills rows 4-7 with copies
+// of rows 0-3 and drops them. A in 8-row blocks of 320 B a k-block: [f32 * 8] [s16 * 8] [16 B
+// padding] [int8 * 32 * 8], the data 64-byte aligned when the block is. B is loaded into v16-v23
+// (the accumulators are free then); the accumulators' second registers hold rows 4-7. Output rows
+// 0-3 build up in v28-v31, rows 4-7 in v8-v11.
+void gemm_kernel_i8i8_m8(size_t          blk_len,
+                         const uint8_t * quant_a_ptr,
+                         const uint8_t * quant_b_data,
+                         const uint8_t * quant_b_zp,
+                         float *         c_ptr,
+                         size_t          count_m,
+                         size_t          count_n,
+                         size_t          k_blks,
+                         size_t          ldc) {
+    GGML_ASSERT(blk_len == 32);
+    int64_t b_data_stride = k_blks * sizeof(ggml_fp16_t) + k_blks * blk_len;
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * b_data = quant_b_data + ni * b_data_stride;
+        const uint8_t * a_data = quant_a_ptr;
+        float *         dst_c  = c_ptr + ni;
+        size_t          bk     = k_blks;
+
+        asm volatile(
+            "vsetvli        t0, zero, e32, m1     \n\t"
+            "vxor.vv        v28, v28, v28         \n\t"
+            "vxor.vv        v29, v29, v29         \n\t"
+            "vxor.vv        v30, v30, v30         \n\t"
+            "vxor.vv        v31, v31, v31         \n\t"
+            "vxor.vv        v8, v8, v8            \n\t"
+            "vxor.vv        v9, v9, v9            \n\t"
+            "vxor.vv        v10, v10, v10         \n\t"
+            "vxor.vv        v11, v11, v11         \n\t"
+
+            ".align 4                             \n\t"
+            "BLK_LOOP%=:                          \n\t"
+            "flw            fa0, (%[A])           \n\t"
+            "flw            fa1, 4(%[A])          \n\t"
+            "flw            fa2, 8(%[A])          \n\t"
+            "flw            fa3, 12(%[A])         \n\t"
+            "flw            fa4, 16(%[A])         \n\t"
+            "flw            fa5, 20(%[A])         \n\t"
+            "flw            fa6, 24(%[A])         \n\t"
+            "flw            fa7, 28(%[A])         \n\t"
+            "addi           %[A], %[A], 64        \n\t"
+
+            // B's scales, fp16 to f32
+            "vsetvli        t0, x0, e16, mf2      \n\t"
+            "vle16.v        v13, (%[B])           \n\t"
+            "addi           %[B], %[B], 64        \n\t"
+            "vfwcvt.f.f.v   v12, v13              \n\t"
+
+            "vsetvli        t0, zero, e32, m1     \n\t"
+            "vl2r.v         v0, (%[A])            \n\t"  // 8*32@i8
+            "addi           %[A], %[A], 256       \n\t"
+            "vl4r.v         v16, (%[B])           \n\t"  // 32*32@i8
+            "addi           %[B], %[B], 512       \n\t"
+            "vl4r.v         v20, (%[B])           \n\t"
+            "addi           %[B], %[B], 512       \n\t"
+
+            "vupack.vv      v2, v0, v1, 1         \n\t"
+            "vupack.vv      v24, v16, v17, 1      \n\t"
+            "vupack.vv      v26, v18, v19, 1      \n\t"
+            "vupack.vv      v4, v20, v21, 1       \n\t"
+            "vupack.vv      v6, v22, v23, 1       \n\t"
+
+            "vxor.vv        v16, v16, v16         \n\t"
+            "vxor.vv        v17, v16, v16         \n\t"
+            "vxor.vv        v18, v16, v16         \n\t"
+            "vxor.vv        v19, v16, v16         \n\t"
+            "vxor.vv        v20, v16, v16         \n\t"
+            "vxor.vv        v21, v16, v16         \n\t"
+            "vxor.vv        v22, v16, v16         \n\t"
+            "vxor.vv        v23, v16, v16         \n\t"
+
+            "vmadot         v16, v2, v24, i8      \n\t"
+            "vmadot         v18, v2, v26, i8      \n\t"
+            "vmadot         v20, v2, v4, i8       \n\t"
+            "vmadot         v22, v2, v6, i8       \n\t"
+            "vmadot         v16, v3, v25, i8      \n\t"
+            "vmadot         v18, v3, v27, i8      \n\t"
+            "vmadot         v20, v3, v5, i8       \n\t"
+            "vmadot         v22, v3, v7, i8       \n\t"
+
+            // one row of 32 columns a register: rows 0-3 in v16-v19, rows 4-7 in v20-v23
+            "vpack.vv       v0, v16, v18, 2       \n\t"
+            "vpack.vv       v2, v20, v22, 2       \n\t"
+            "vpack.vv       v4, v17, v19, 2       \n\t"
+            "vpack.vv       v6, v21, v23, 2       \n\t"
+            "vpack.vv       v16, v0, v2, 3        \n\t"
+            "vpack.vv       v18, v1, v3, 3        \n\t"
+            "vpack.vv       v20, v4, v6, 3        \n\t"
+            "vpack.vv       v22, v5, v7, 3        \n\t"
+
+            "vfcvt.f.x.v    v16, v16              \n\t"
+            "vfcvt.f.x.v    v17, v17              \n\t"
+            "vfcvt.f.x.v    v18, v18              \n\t"
+            "vfcvt.f.x.v    v19, v19              \n\t"
+            "vfcvt.f.x.v    v20, v20              \n\t"
+            "vfcvt.f.x.v    v21, v21              \n\t"
+            "vfcvt.f.x.v    v22, v22              \n\t"
+            "vfcvt.f.x.v    v23, v23              \n\t"
+
+            "vfmul.vv       v16, v16, v12         \n\t"
+            "vfmul.vv       v17, v17, v12         \n\t"
+            "vfmul.vv       v18, v18, v12         \n\t"
+            "vfmul.vv       v19, v19, v12         \n\t"
+            "vfmul.vv       v20, v20, v12         \n\t"
+            "vfmul.vv       v21, v21, v12         \n\t"
+            "vfmul.vv       v22, v22, v12         \n\t"
+            "vfmul.vv       v23, v23, v12         \n\t"
+
+            "addi           %[BK], %[BK], -1      \n\t"
+            "vfmacc.vf      v28, fa0, v16         \n\t"
+            "vfmacc.vf      v29, fa1, v17         \n\t"
+            "vfmacc.vf      v30, fa2, v18         \n\t"
+            "vfmacc.vf      v31, fa3, v19         \n\t"
+            "vfmacc.vf      v8, fa4, v20          \n\t"
+            "vfmacc.vf      v9, fa5, v21          \n\t"
+            "vfmacc.vf      v10, fa6, v22         \n\t"
+            "vfmacc.vf      v11, fa7, v23         \n\t"
+
+            "bgtz           %[BK], BLK_LOOP%=     \n\t"
+
+            "vse32.v        v28, (%[DST])         \n\t"
+            "add            t2, %[DST], %[LDC]    \n\t"
+            "vse32.v        v29, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vse32.v        v30, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vse32.v        v31, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vse32.v        v8, (t2)              \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vse32.v        v9, (t2)              \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vse32.v        v10, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vse32.v        v11, (t2)             \n\t"
+            : [A] "+r"(a_data), [B] "+r"(b_data), [BK] "+r"(bk)
+            : [DST] "r"(dst_c), [LDC] "r"(ldc * 4)
+            : "t0", "t2", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+              "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+              "v30", "v31", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "memory");
+    }
+}
+
 void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
                                   const uint8_t ** quant_a_ptr,
                                   const uint8_t *  quant_b_data,
@@ -5774,6 +5920,24 @@ size_t gemm_kernel_i8i8(size_t          blk_len,
 #endif
         return 1;
     }
+}
+
+// gemm_kernel_i8i8 with 8 rows a call where there are 8: A's groups of 8 rows in the 8-row layout of
+// gemm_kernel_i8i8_m8, a group of fewer as gemm_kernel_i8i8 takes it (4 rows, then single rows).
+size_t gemm_kernel_i8i8_r8(size_t          blk_len,
+                           const uint8_t * quant_a_ptr,
+                           const uint8_t * quant_b_data,
+                           const uint8_t * quant_b_zp,
+                           float *         c_ptr,
+                           size_t          count_m,
+                           size_t          count_n,
+                           size_t          k_blks,
+                           size_t          ldc) {
+    if (count_m >= 8) {
+        gemm_kernel_i8i8_m8(blk_len, quant_a_ptr, quant_b_data, quant_b_zp, c_ptr, count_m, count_n, k_blks, ldc);
+        return 8;
+    }
+    return gemm_kernel_i8i8(blk_len, quant_a_ptr, quant_b_data, quant_b_zp, c_ptr, count_m, count_n, k_blks, ldc);
 }
 
 size_t gemm_kernel_i8mxfp4(size_t          blk_len,

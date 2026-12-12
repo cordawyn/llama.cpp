@@ -163,6 +163,39 @@ static size_t ime_gemm(const spacemit_kernels::gemm_kernel_quantize_def & kernel
     return rows;
 }
 
+// The 8-row A layout of ime2::gemm_kernel_i8i8_m8: per k-block [f32 * 8] [s16 * 8] [16 B padding]
+// [int8 * 32 * 8], 40 B a row; data 64-byte aligned when the block is.
+static constexpr size_t q8_r8_row_blk_size(size_t blk_len) {
+    return (8 * (sizeof(float) + sizeof(int16_t)) + 16 + 8 * blk_len) / 8;
+}
+
+// Rows 0-7 of a (rows count_k apart) into that layout, through two runs of the 4-row quantiser.
+static void quantize_a_8row_i8(const spacemit_kernels::quantize_a_row_def & quantize_4row,
+                               size_t                                       blk_len,
+                               const float *                                a,
+                               size_t                                       count_k,
+                               uint8_t *                                    out) {
+    const size_t                      s4     = 4 * spacemit_kernels::q8_blk_size(blk_len, true);
+    const size_t                      s8     = 8 * q8_r8_row_blk_size(blk_len);
+    const size_t                      k_blks = spacemit_kernels::div_round_up(count_k, blk_len);
+    thread_local std::vector<uint8_t> tmp;
+    tmp.resize(2 * k_blks * s4);
+    quantize_4row(blk_len, a, count_k, tmp.data());
+    quantize_4row(blk_len, a + 4 * count_k, count_k, tmp.data() + k_blks * s4);
+    for (size_t kb = 0; kb < k_blks; kb++) {
+        const uint8_t * lo = tmp.data() + kb * s4;
+        const uint8_t * hi = lo + k_blks * s4;
+        uint8_t *       d  = out + kb * s8;
+        memcpy(d, lo, 16);           // scales
+        memcpy(d + 16, hi, 16);
+        memcpy(d + 32, lo + 16, 8);  // sums
+        memcpy(d + 40, hi + 16, 8);
+        memset(d + 48, 0, 16);
+        memcpy(d + 64, lo + 24, 4 * blk_len);
+        memcpy(d + 64 + 4 * blk_len, hi + 24, 4 * blk_len);
+    }
+}
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr size_t get_repacked_block_type_size() {
     if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K> || std::is_same_v<BLOC_TYPE, block_q8_0>) {
         return sizeof(block_q8_0);
@@ -217,8 +250,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                         size =
                             spacemit_kernels::div_round_up(src1_nelements, QK_K) * spacemit_kernels::q8k_blk_size(QK_K);
                     } else if constexpr (INTER_SIZE == QK4_0) {
+                        // the larger of the 4-row and 8-row layouts, and room to align to 64 bytes
                         size = spacemit_kernels::div_round_up(src1_nelements, QK4_0) *
-                               spacemit_kernels::q8_blk_size(QK4_0, true);
+                                   std::max(spacemit_kernels::q8_blk_size(QK4_0, true), q8_r8_row_blk_size(QK4_0)) +
+                               64;
                     } else if constexpr (INTER_SIZE == 256) {
                         size = spacemit_kernels::div_round_up(src1_nelements, 256) *
                                spacemit_kernels::q8_hp_blk_size(256, true, true);
@@ -344,6 +379,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         bool                                       set_kernel_impl = false;
 
         int64_t block_stride_a = spacemit_kernels::q8_blk_size(a_blk_len);
+        bool    rows8          = false;  // A in groups of 8 rows, for ime2::gemm_kernel_i8i8_r8
 
 #if defined(RISCV64_SPACEMIT_IME2)
         if (!set_kernel_impl && (global_spine_env_info.use_ime2)) {
@@ -354,6 +390,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
             if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K> || std::is_same_v<BLOC_TYPE, block_q8_0>) {
                 gemm_kernel     = spacemit_kernels::ime2::gemm_kernel_i8i8;
                 set_kernel_impl = true;
+                if (std::is_same_v<BLOC_TYPE, block_q8_0> && gemm_m >= 8) {
+                    gemm_kernel    = spacemit_kernels::ime2::gemm_kernel_i8i8_r8;
+                    block_stride_a = q8_r8_row_blk_size(a_blk_len);
+                    rows8          = true;
+                }
             } else if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0> || std::is_same_v<BLOC_TYPE, block_q4_1> ||
                                  std::is_same_v<BLOC_TYPE, block_q4_K>) {
                 if constexpr (INTER_SIZE == 256) {
@@ -419,18 +460,22 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         const int64_t row_stride_a        = a_k_blks * block_stride_a;
         const int64_t gemm_workspace_size = GGML_PAD(gemm_m * row_stride_a, alignof(int64_t));
 
-        if (ith == 0 && params->wsize < gemm_workspace_size) {
+        const int64_t ws_align = rows8 ? 64 : 0;
+        if (ith == 0 && params->wsize < gemm_workspace_size + ws_align) {
             GGML_ABORT("wsize less than gemm_workspace_size");
         }
 
         uintptr_t ws_ptr = reinterpret_cast<uintptr_t>(params->wdata);
+        if (rows8) {
+            ws_ptr = GGML_PAD(ws_ptr, 64);
+        }
 
         void *        tcm_buffer      = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer;
         const int64_t tcm_buffer_size = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size;
 
         auto * quant_a_buffer = reinterpret_cast<uint8_t *>(ws_ptr);
 
-        constexpr int64_t row_align = 4;
+        const int64_t     row_align = rows8 ? 8 : 4;
         const int64_t     row_blks  = spacemit_kernels::div_round_up(gemm_m, row_align);
 
         const int64_t row_stride_b      = b_k_blks * get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
@@ -459,11 +504,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 int m_idx             = m_row_blk * row_align;
                 int rows_tobe_handled = (gemm_m - m_idx) > row_align ? row_align : (gemm_m - m_idx);
 
-                if (rows_tobe_handled == row_align && quantize_a_4row_i8 != nullptr) {
-                    const float * a_row_ptr       = feature + m_idx * gemm_k;
-                    auto *        quant_a_row_ptr = quant_a_buffer + m_idx * row_stride_a;
-                    quantize_a_4row_i8(a_blk_len, a_row_ptr, gemm_k, quant_a_row_ptr);
+                if (rows8 && rows_tobe_handled == 8) {
+                    quantize_a_8row_i8(quantize_a_4row_i8, a_blk_len, feature + m_idx * gemm_k, gemm_k,
+                                       quant_a_buffer + m_idx * row_stride_a);
                 } else {
+                    // as the kernels take them: 4 rows, then single rows
+                    if (rows_tobe_handled >= 4 && quantize_a_4row_i8 != nullptr) {
+                        quantize_a_4row_i8(a_blk_len, feature + m_idx * gemm_k, gemm_k,
+                                           quant_a_buffer + m_idx * row_stride_a);
+                        rows_tobe_handled -= 4;
+                        m_idx += 4;
+                    }
                     while (rows_tobe_handled) {
                         const float * a_row_ptr       = feature + m_idx * gemm_k;
                         auto *        quant_a_row_ptr = quant_a_buffer + m_idx * row_stride_a;
