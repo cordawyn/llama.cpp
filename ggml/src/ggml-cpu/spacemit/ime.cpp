@@ -487,7 +487,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 std::min(gemm_n_stride, spacemit_kernels::div_round_up(max_gemm_n_stride, NB_COLS) * NB_COLS);
         }
 
-        if (gemm_n_stride == gemm_n && tcm_buffer != nullptr && per_mb_rows_wsize <= tcm_buffer_size) {
+        // GGML_SPACEMIT_PANELS=1: batches too take the weight-panel path below, each 32-column panel
+        // copied once into the TCM and run against every row, rather than 4 rows at a time against all
+        // of the weights (on the BPI-SM10 the q8_0 products ran at about 500 GOP/s in prompts).
+        const char * panels_env = getenv("GGML_SPACEMIT_PANELS");  // read each call, so a test can switch it
+        const bool   panels     = panels_env != nullptr && atoi(panels_env) != 0;
+        const bool panel_fits = tcm_buffer != nullptr && per_nb_cols_wsize <= tcm_buffer_size;
+
+        if (gemm_n_stride == gemm_n && tcm_buffer != nullptr && per_mb_rows_wsize <= tcm_buffer_size &&
+            !(panels && panel_fits)) {
             for (int64_t m_start = ith * row_align; m_start < gemm_m; m_start += row_align * nth) {
                 uint8_t * b_col    = reinterpret_cast<uint8_t *>(w_data);
                 uint8_t * b_col_zp = block_type_has_zp<BLOC_TYPE>() ? b_col : nullptr;
@@ -517,7 +525,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                     }
                 }
             }
-        } else if (tcm_buffer != nullptr && per_nb_cols_wsize <= tcm_buffer_size) {
+        } else if (panel_fits) {
             uint8_t * a_row = quant_a_buffer;
             uint8_t * b_col = reinterpret_cast<uint8_t *>(tcm_buffer);
             if ((gemm_workspace_size + per_nb_cols_wsize) <= tcm_buffer_size) {
