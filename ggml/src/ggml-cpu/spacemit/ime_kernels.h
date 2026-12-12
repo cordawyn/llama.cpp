@@ -156,6 +156,15 @@ size_t gemm_kernel_i8i8(size_t          blk_len,
                         size_t          k_blks,
                         size_t          ldc);
 
+// 8 tokens a call for q4 weights with zero points, A an 8-token tile of 320 B a k-block:
+// [f32 scale * 8] [f32 sum * 8] [low u4 nibbles] [high s4 nibbles], each 8 rows of 16 B.
+void moe_r8_gemm_kernel_i8i4(size_t          blk_len,
+                             const uint8_t * a_tile,
+                             const uint8_t * quant_b_data,
+                             float **        c_ptr,
+                             size_t          count_n,
+                             size_t          k_blks);
+
 // 8 rows a call where count_m allows: A's groups of 8 rows in 320 B a k-block,
 // [f32 * 8] [s16 * 8] [16 B padding] [int8 * 32 * 8]; a group of fewer as gemm_kernel_i8i8 takes it.
 size_t gemm_kernel_i8i8_r8(size_t          blk_len,
