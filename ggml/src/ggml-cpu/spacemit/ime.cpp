@@ -196,6 +196,33 @@ static void quantize_a_8row_i8(const spacemit_kernels::quantize_a_row_def & quan
     }
 }
 
+// An 8-token tile of ime2::moe_r8_gemm_kernel_i8i4 from 8 rows quantised by rvv::quantize_a_row_i8
+// (k-blocks of [f32 scale] [s16 sum] [int8 * 32]): per k-block [f32 scale * 8] [f32 sum * 8], then
+// the low and the high nibbles of the 8 rows, 16 B a row (k = 2 * byte + nibble, low first).
+static constexpr size_t q4_r8_tile_blk_size = 320;
+
+static void build_q4_r8_tile(const uint8_t * const * rows, size_t k_blks, uint8_t * out) {
+    constexpr size_t src_blk = sizeof(float) + sizeof(int16_t) + 32;
+    for (size_t kb = 0; kb < k_blks; kb++) {
+        uint8_t * d = out + kb * q4_r8_tile_blk_size;
+        for (int r = 0; r < 8; r++) {
+            const uint8_t * src = rows[r] + kb * src_blk;
+            int16_t         sum;
+            memcpy(d + r * 4, src, 4);
+            memcpy(&sum, src + 4, 2);
+            const float fsum = sum;
+            memcpy(d + 32 + r * 4, &fsum, 4);
+            const uint8_t * q  = src + 6;
+            uint8_t *       lo = d + 64 + 16 * r;
+            uint8_t *       hi = d + 192 + 16 * r;
+            for (int k = 0; k < 32; k += 2) {
+                lo[k / 2] = (uint8_t) ((q[k] & 15) | (q[k + 1] & 15) << 4);
+                hi[k / 2] = (uint8_t) ((q[k] >> 4) | (q[k + 1] >> 4) << 4);
+            }
+        }
+    }
+}
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> constexpr size_t get_repacked_block_type_size() {
     if constexpr (std::is_same_v<BLOC_TYPE, block_q6_K> || std::is_same_v<BLOC_TYPE, block_q8_0>) {
         return sizeof(block_q8_0);
@@ -289,6 +316,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
                     size += sizeof_mmid_row_mapping * ne02 * (ne12 + 1) + (ne02 + 1) * sizeof(int64_t);
+
+                    if constexpr (INTER_SIZE == QK4_0) {
+                        // the experts' 8-token tiles, at most one per 8 of their rows (tokens x experts used:
+                        // src1 may hold one row for all of a token's experts), and where each expert's start
+                        const int64_t rows = op->src[2]->ne[0] * op->src[2]->ne[1];
+                        size +=
+                            ne02 * sizeof(int64_t) + 64 +
+                            rows * spacemit_kernels::div_round_up(op->src[1]->ne[0], QK4_0) * (q4_r8_tile_blk_size / 8);
+                    }
 
                     size = GGML_PAD(size, sizeof(int64_t));
 
@@ -737,6 +773,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         spacemit_kernels::gemm_kernel_quantize_def     gemm_kernel;
         spacemit_kernels::moe_gemm_kernel_quantize_def moe_gemm_kernel_m2;
         bool                                           set_kernel_impl = false;
+        bool moe_r8 = false;  // groups of 8 tokens to ime2::moe_r8_gemm_kernel_i8i4
         size_t                                         block_stride_a  = spacemit_kernels::q8_blk_size(QK4_0);
 
 #if defined(RISCV64_SPACEMIT_IME2)
@@ -760,6 +797,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                     quantize_a_row_i8  = spacemit_kernels::rvv::quantize_a_row_i8;
                     block_stride_a     = spacemit_kernels::q8_blk_size(a_blk_len, true);
                     set_kernel_impl    = true;
+                    // GGML_SPACEMIT_MOE_R8=0 keeps 2 tokens a call; read each call, so a test can switch it
+                    const char * r8_env = getenv("GGML_SPACEMIT_MOE_R8");
+                    moe_r8 = block_type_has_zp<BLOC_TYPE>() && ne12 >= 8 && (r8_env == nullptr || atoi(r8_env) != 0);
                 }
             } else if constexpr (std::is_same_v<BLOC_TYPE, block_q2_K>) {
                 quantize_a_row_i8 = spacemit_kernels::rvv::quantize_a_row_i8k;
@@ -873,6 +913,51 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
             valid_ep_count[0]  = valid_ep_count_t;
             valid_act_count[0] = valid_act_count_t;
         }
+
+        // The experts' 8-token tiles: expert e's first at r8_tile_start[e], each q4_r8_tile_blk_size a
+        // k-block, its rows MMID_MATRIX_ROW(e, 8 g) to (e, 8 g + 7); built once, by all threads.
+        int64_t *    r8_tile_start = (int64_t *) (matrix_rows + n_as * ne12);
+        uint8_t *    r8_tiles      = (uint8_t *) GGML_PAD((uintptr_t) (r8_tile_start + n_as), 64);
+        const size_t r8_tile_size  = a_k_blks * q4_r8_tile_blk_size;
+        if (moe_r8) {
+            if (ith == 0) {
+                int64_t n = 0;
+                for (int e = 0; e < n_as; e++) {
+                    r8_tile_start[e] = n;
+                    n += matrix_row_counts[e] / 8;
+                }
+            }
+            ggml_barrier(params->threadpool);
+            int64_t t = 0;  // the tile's index over all experts
+            for (int e = 0; e < n_as; e++) {
+                for (int64_t g = 0; g < matrix_row_counts[e] / 8; g++, t++) {
+                    if (t % nth != ith) {
+                        continue;
+                    }
+                    const uint8_t * rows[8];
+                    for (int r = 0; r < 8; r++) {
+                        const mmid_row_mapping m = MMID_MATRIX_ROW(e, 8 * g + r);
+                        rows[r]                  = quant_a_buffer + (m.i1 % ne11) * nbw1 + m.i2 * nbw2;
+                    }
+                    build_q4_r8_tile(rows, a_k_blks, r8_tiles + t * r8_tile_size);
+                }
+            }
+        }
+        // runs expert cur_a's groups of 8 tokens on columns [col0, col0 + count_n), B from b;
+        // returns the first token left
+        const auto run_r8 = [&](int64_t cur_a, const uint8_t * b, int64_t col0, int64_t count_n) -> int64_t {
+            const int64_t groups = matrix_row_counts[cur_a] / 8;
+            for (int64_t g = 0; g < groups; g++) {
+                float * c[8];
+                for (int r = 0; r < 8; r++) {
+                    const mmid_row_mapping m = MMID_MATRIX_ROW(cur_a, 8 * g + r);
+                    c[r]                     = (float *) ((char *) dst->data + m.i1 * nb1 + m.i2 * nb2) + col0;
+                }
+                spacemit_kernels::ime2::moe_r8_gemm_kernel_i8i4(
+                    b_blk_len, r8_tiles + (r8_tile_start[cur_a] + g) * r8_tile_size, b, c, count_n, b_k_blks);
+            }
+            return groups * 8;
+        };
 
         const int64_t barrier_idx = static_cast<int64_t>(ith / 2);
 
@@ -1001,6 +1086,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                 }
 
                 int ir1 = src1_cur_start;
+                if (moe_r8) {
+                    ir1 = run_r8(cur_a, src0_cur, src0_cur_start, src0_cur_end - src0_cur_start);
+                }
 
                 if (extra_tcm_buffer_size >= nbw1 && extra_tcm_buffer != nullptr) {
                     int64_t quant_a_tile_size = extra_tcm_buffer_size / nbw1;

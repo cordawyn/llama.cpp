@@ -5489,6 +5489,156 @@ void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
 #endif
 }
 
+// 8 tokens a pass for q4 weights with zero points: vmadot.hp's whole 8-row i4 tile, where
+// moe_m2_gemm_kernel_i8i4 fills 2 rows. A is an 8-token tile, 320 B a k-block: [f32 scale * 8]
+// [f32 sum * 8] [low nibbles] [high nibbles], each nibble image 8 rows of 16 B (k = 2 * byte +
+// nibble, low first), as the i4 tile reads it, 64-byte aligned. B as moe_m2_gemm_kernel_i8i4
+// reads it, a k-block of a 32-column panel 32 fp16 scales, 32 u8 zero points, 32 x 32 u4.
+// The same sums as that kernel, bit for bit: asum * zp is an exact integer in f32, so one
+// vfmacc.vf of f32 sum and zero point gives its vwmul, vfcvt and vfadd. Rows to c_ptr[0..7].
+void moe_r8_gemm_kernel_i8i4(size_t          blk_len,
+                             const uint8_t * a_tile,
+                             const uint8_t * quant_b_data,
+                             float **        c_ptr,
+                             size_t          count_n,
+                             size_t          k_blks) {
+    GGML_ASSERT(blk_len == 32);
+    const int64_t b_data_stride = k_blks * (sizeof(ggml_fp16_t) + 16 * sizeof(int8_t) + sizeof(int8_t));
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * b_data = quant_b_data + ni * b_data_stride;
+        const uint8_t * a_data = a_tile;
+        size_t          bk     = k_blks;
+        float *         d0 = c_ptr[0] + ni, *d1 = c_ptr[1] + ni, *d2 = c_ptr[2] + ni, *d3 = c_ptr[3] + ni;
+        float *         d4 = c_ptr[4] + ni, *d5 = c_ptr[5] + ni, *d6 = c_ptr[6] + ni, *d7 = c_ptr[7] + ni;
+
+        asm volatile(
+            "vsetvli        t0, x0, e32, m1         \n\t"
+            "vxor.vv        v28, v28, v28           \n\t"
+            "vxor.vv        v29, v29, v29           \n\t"
+            "vxor.vv        v30, v30, v30           \n\t"
+            "vxor.vv        v31, v31, v31           \n\t"
+            "vxor.vv        v10, v10, v10           \n\t"
+            "vxor.vv        v11, v11, v11           \n\t"
+            "vxor.vv        v12, v12, v12           \n\t"
+            "vxor.vv        v13, v13, v13           \n\t"
+            "vsetvli        t0, x0, e16, m1         \n\t"
+            "vmv.v.i        v0, 1                   \n\t"  // the scales: 1 (low), 16 (high)
+            "vsll.vi        v1, v0, 4               \n\t"
+            "vfcvt.f.x.v    v0, v0                  \n\t"
+            "vfcvt.f.x.v    v1, v1                  \n\t"
+
+            ".align 4                               \n\t"
+            "BLK_LOOP%=:                            \n\t"
+            "flw            fa0, (%[A])             \n\t"  // A's scales
+            "flw            fa1, 4(%[A])            \n\t"
+            "flw            fa2, 8(%[A])            \n\t"
+            "flw            fa3, 12(%[A])           \n\t"
+            "flw            fa4, 16(%[A])           \n\t"
+            "flw            fa5, 20(%[A])           \n\t"
+            "flw            fa6, 24(%[A])           \n\t"
+            "flw            fa7, 28(%[A])           \n\t"
+            "flw            ft0, 32(%[A])           \n\t"  // A's sums
+            "flw            ft1, 36(%[A])           \n\t"
+            "flw            ft2, 40(%[A])           \n\t"
+            "flw            ft3, 44(%[A])           \n\t"
+            "flw            ft4, 48(%[A])           \n\t"
+            "flw            ft5, 52(%[A])           \n\t"
+            "flw            ft6, 56(%[A])           \n\t"
+            "flw            ft7, 60(%[A])           \n\t"
+            "addi           %[A], %[A], 64          \n\t"
+            "vsetvli        t0, x0, e16, m1         \n\t"
+            "vl2r.v         v2, (%[A])              \n\t"  // low u4 in v2, high s4 in v3
+            "addi           %[A], %[A], 256         \n\t"
+            "addi           t1, %[B], 96            \n\t"
+            "vl4r.v         v4, (t1)                \n\t"  // 32*32@u4
+
+            "vxor.vv        v18, v18, v18           \n\t"
+            "vxor.vv        v19, v19, v19           \n\t"
+            "vxor.vv        v20, v20, v20           \n\t"
+            "vxor.vv        v21, v21, v21           \n\t"
+            "vmadotsu.hp    v18, v3, v4, v1, 0, i4  \n\t"  // high 4
+            "vmadotsu.hp    v19, v3, v5, v1, 0, i4  \n\t"
+            "vmadotsu.hp    v20, v3, v6, v1, 0, i4  \n\t"
+            "vmadotsu.hp    v21, v3, v7, v1, 0, i4  \n\t"
+            "vmadotu.hp     v18, v2, v4, v0, 0, i4  \n\t"  // low 4
+            "vmadotu.hp     v19, v2, v5, v0, 0, i4  \n\t"
+            "vmadotu.hp     v20, v2, v6, v0, 0, i4  \n\t"
+            "vmadotu.hp     v21, v2, v7, v0, 0, i4  \n\t"
+
+            // two rows of 32 columns a register: rows 0-3 in v20, v21, rows 4-7 in v22, v23
+            "vpack.vv       v4, v18, v19, 1         \n\t"
+            "vpack.vv       v6, v20, v21, 1         \n\t"
+            "vpack.vv       v20, v4, v6, 2          \n\t"
+            "vpack.vv       v22, v5, v7, 2          \n\t"
+
+            // B's scales to f32 in v8, its zero points to f32 in v4
+            "vsetvli        t0, x0, e16, mf2        \n\t"
+            "vle16.v        v4, (%[B])              \n\t"
+            "vsetvli        t0, x0, e16, m1         \n\t"
+            "vpack.vv       v6, v4, v4, 3           \n\t"
+            "vfwcvt.f.f.v   v8, v6                  \n\t"
+            "addi           t1, %[B], 64            \n\t"
+            "vsetvli        t0, x0, e8, mf4         \n\t"
+            "vle8.v         v5, (t1)                \n\t"
+            "addi           %[B], %[B], 608         \n\t"
+            "vsetvli        t0, x0, e32, m1         \n\t"
+            "vzext.vf4      v4, v5                  \n\t"
+            "vfcvt.f.xu.v   v4, v4                  \n\t"
+
+            // one row a register
+            "vsetvli        t0, x0, e16, m1         \n\t"
+            "vfwcvt.f.f.v   v16, v20                \n\t"
+            "vfwcvt.f.f.v   v18, v21                \n\t"
+            "vfwcvt.f.f.v   v24, v22                \n\t"
+            "vfwcvt.f.f.v   v26, v23                \n\t"
+
+            // per row: (tile + sum * zp) * B's scale, times A's scale into the output
+            "vsetvli        t0, x0, e32, m1         \n\t"
+            "vfmacc.vf      v16, ft0, v4            \n\t"
+            "vfmacc.vf      v17, ft1, v4            \n\t"
+            "vfmacc.vf      v18, ft2, v4            \n\t"
+            "vfmacc.vf      v19, ft3, v4            \n\t"
+            "vfmacc.vf      v24, ft4, v4            \n\t"
+            "vfmacc.vf      v25, ft5, v4            \n\t"
+            "vfmacc.vf      v26, ft6, v4            \n\t"
+            "vfmacc.vf      v27, ft7, v4            \n\t"
+            "vfmul.vv       v16, v16, v8            \n\t"
+            "vfmul.vv       v17, v17, v8            \n\t"
+            "vfmul.vv       v18, v18, v8            \n\t"
+            "vfmul.vv       v19, v19, v8            \n\t"
+            "vfmul.vv       v24, v24, v8            \n\t"
+            "vfmul.vv       v25, v25, v8            \n\t"
+            "vfmul.vv       v26, v26, v8            \n\t"
+            "vfmul.vv       v27, v27, v8            \n\t"
+            "addi           %[BK], %[BK], -1        \n\t"
+            "vfmacc.vf      v28, fa0, v16           \n\t"
+            "vfmacc.vf      v29, fa1, v17           \n\t"
+            "vfmacc.vf      v30, fa2, v18           \n\t"
+            "vfmacc.vf      v31, fa3, v19           \n\t"
+            "vfmacc.vf      v10, fa4, v24           \n\t"
+            "vfmacc.vf      v11, fa5, v25           \n\t"
+            "vfmacc.vf      v12, fa6, v26           \n\t"
+            "vfmacc.vf      v13, fa7, v27           \n\t"
+            "bgtz           %[BK], BLK_LOOP%=       \n\t"
+
+            "vse32.v        v28, (%[D0])            \n\t"
+            "vse32.v        v29, (%[D1])            \n\t"
+            "vse32.v        v30, (%[D2])            \n\t"
+            "vse32.v        v31, (%[D3])            \n\t"
+            "vse32.v        v10, (%[D4])            \n\t"
+            "vse32.v        v11, (%[D5])            \n\t"
+            "vse32.v        v12, (%[D6])            \n\t"
+            "vse32.v        v13, (%[D7])            \n\t"
+            : [A] "+r"(a_data), [B] "+r"(b_data), [BK] "+r"(bk)
+            : [D0] "r"(d0), [D1] "r"(d1), [D2] "r"(d2), [D3] "r"(d3), [D4] "r"(d4), [D5] "r"(d5), [D6] "r"(d6),
+              [D7] "r"(d7)
+            : "t0", "t1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+              "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+              "v30", "v31", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "ft0", "ft1", "ft2", "ft3", "ft4",
+              "ft5", "ft6", "ft7", "memory");
+    }
+}
+
 void moe_m2_gemm_kernel_i8i5_impl(size_t           blk_len,
                                   const uint8_t ** quant_a_ptr,
                                   const uint8_t *  quant_b_data,
