@@ -1782,6 +1782,11 @@ static const ggml::cpu::tensor_traits * ggml_riscv64_spacemit_get_optimal_repack
             break;
         case GGML_TYPE_Q4_K:
             {
+                // GGML_SPACEMIT_Q4_K=0 leaves Q4_K to ggml's own path, which keeps each block's minimum
+                // exact where the repack rounds it to an integer zero point
+                if (const char * e = getenv("GGML_SPACEMIT_Q4_K"); e != nullptr && atoi(e) == 0) {
+                    break;
+                }
 #if defined(RISCV64_SPACEMIT_IME2)
                 if (cur->ne[1] % 32 == 0 && (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
                     return &ggml::cpu::riscv64_spacemit::q4_k_32x32_q8_0;
