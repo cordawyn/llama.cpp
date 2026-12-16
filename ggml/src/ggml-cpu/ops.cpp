@@ -9852,7 +9852,13 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    // GGML_FA_SPLIT_KV=0 turns the split-KV decode path off, to time the path without it
+    static const bool split_kv_off     = [] {
+        const char * e = getenv("GGML_FA_SPLIT_KV");
+        return e != nullptr && atoi(e) == 0;
+    }();
+    const bool use_split_kv_path = !use_ref && !split_kv_off && !kv_rows && (neq1 == 1 && neq3 == 1) &&
+                                   kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
