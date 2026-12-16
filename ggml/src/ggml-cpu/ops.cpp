@@ -9596,12 +9596,14 @@ static void ggml_flash_attn_ext_reduce_partials(
 }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
-// One-token flash attention over a bf16 cache, for RVV. GGML_RV_FA_DECODE=0 turns it off.
-// Off unless GGML_RV_FA_DECODE=1: on the BPI-SM10's A100s it took 146 ns a row and head
-// against the generic path's 90 (the indexed loads, most likely).
-static bool ggml_fa_rvv_decode_enabled() {
+// One-token flash attention over a bf16 cache, for RVV, off by default. GGML_RV_FA_DECODE=1
+// scores a tile's rows by indexed loads down K's columns: on the BPI-SM10's A100s it took
+// 146 ns a row and head against the generic path's 90 (the indexed loads, most likely).
+// GGML_RV_FA_DECODE=2 loads each kept K row contiguously instead, once for the four heads,
+// with a reduction per row and head.
+static int ggml_fa_rvv_decode_mode() {
     const char * e = getenv("GGML_RV_FA_DECODE");
-    return e != nullptr && atoi(e) != 0;
+    return e != nullptr ? atoi(e) : 0;
 }
 
 // Each thread takes a share of the KV columns (the mask's, or the row list's), for every query
@@ -9612,7 +9614,8 @@ static bool ggml_fa_rvv_decode_enabled() {
 // M, S and VKQ per head; the threads then combine them per head.
 static void ggml_compute_forward_flash_attn_ext_rvv_decode(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        int mode) {
     const ggml_tensor * q       = dst->src[0];
     const ggml_tensor * k       = dst->src[1];
     const ggml_tensor * v       = dst->src[2];
@@ -9649,6 +9652,7 @@ static void ggml_compute_forward_flash_attn_ext_rvv_decode(
     uint32_t koff[TMAX], voff[TMAX];
     float    mval[TMAX];
     float    P[NH][TMAX];
+    float    SC[NH][TMAX];
 
     for (int64_t g = 0; g < n_head_kv; g++) {
         const char * kbase = (const char *) k->data + g*k->nb[2];
@@ -9687,17 +9691,47 @@ static void ggml_compute_forward_flash_attn_ext_rvv_decode(
                 }
 
                 // scores: four heads, a vector of rows each
-                const vuint32m2_t vk = __riscv_vle32_v_u32m2(koff, t);
-                vfloat32m2_t s0 = __riscv_vfmv_v_f_f32m2(0.0f, t);
-                vfloat32m2_t s1 = s0, s2 = s0, s3 = s0;
-                for (int64_t d = 0; d < DK; d++) {
-                    const vuint16m1_t kc = __riscv_vluxei32_v_u16m1((const uint16_t *) (kbase + 2*d), vk, t);
-                    const vfloat32m2_t kf = __riscv_vreinterpret_v_u32m2_f32m2(
-                        __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(kc, t), 16, t));
-                    s0 = __riscv_vfmacc_vf_f32m2(s0, qh[0][d], kf, t);
-                    s1 = __riscv_vfmacc_vf_f32m2(s1, qh[1][d], kf, t);
-                    s2 = __riscv_vfmacc_vf_f32m2(s2, qh[2][d], kf, t);
-                    s3 = __riscv_vfmacc_vf_f32m2(s3, qh[3][d], kf, t);
+                vfloat32m2_t s0, s1, s2, s3;
+                if (mode == 2) {
+                    // each kept K row loaded contiguously, once for the four heads
+                    const vfloat32m1_t z1 = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+                    for (size_t r = 0; r < t; r++) {
+                        const uint16_t * kr = (const uint16_t *) (kbase + koff[r]);
+                        size_t w = __riscv_vsetvl_e32m4(DK);
+                        vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, w);
+                        vfloat32m4_t a1 = a0, a2 = a0, a3 = a0;
+                        for (int64_t d0 = 0; d0 < DK; d0 += w) {
+                            w = __riscv_vsetvl_e32m4(DK - d0);
+                            const vfloat32m4_t kf = __riscv_vreinterpret_v_u32m4_f32m4(
+                                __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(kr + d0, w), w), 16, w));
+                            a0 = __riscv_vfmacc_vv_f32m4_tu(a0, kf, __riscv_vle32_v_f32m4(qh[0] + d0, w), w);
+                            a1 = __riscv_vfmacc_vv_f32m4_tu(a1, kf, __riscv_vle32_v_f32m4(qh[1] + d0, w), w);
+                            a2 = __riscv_vfmacc_vv_f32m4_tu(a2, kf, __riscv_vle32_v_f32m4(qh[2] + d0, w), w);
+                            a3 = __riscv_vfmacc_vv_f32m4_tu(a3, kf, __riscv_vle32_v_f32m4(qh[3] + d0, w), w);
+                        }
+                        const size_t wa = __riscv_vsetvl_e32m4(DK);
+                        SC[0][r] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a0, z1, wa));
+                        SC[1][r] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a1, z1, wa));
+                        SC[2][r] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a2, z1, wa));
+                        SC[3][r] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a3, z1, wa));
+                    }
+                    s0 = __riscv_vle32_v_f32m2(SC[0], t);
+                    s1 = __riscv_vle32_v_f32m2(SC[1], t);
+                    s2 = __riscv_vle32_v_f32m2(SC[2], t);
+                    s3 = __riscv_vle32_v_f32m2(SC[3], t);
+                } else {
+                    const vuint32m2_t vk = __riscv_vle32_v_u32m2(koff, t);
+                    s0 = __riscv_vfmv_v_f_f32m2(0.0f, t);
+                    s1 = s0, s2 = s0, s3 = s0;
+                    for (int64_t d = 0; d < DK; d++) {
+                        const vuint16m1_t kc = __riscv_vluxei32_v_u16m1((const uint16_t *) (kbase + 2*d), vk, t);
+                        const vfloat32m2_t kf = __riscv_vreinterpret_v_u32m2_f32m2(
+                            __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(kc, t), 16, t));
+                        s0 = __riscv_vfmacc_vf_f32m2(s0, qh[0][d], kf, t);
+                        s1 = __riscv_vfmacc_vf_f32m2(s1, qh[1][d], kf, t);
+                        s2 = __riscv_vfmacc_vf_f32m2(s2, qh[2][d], kf, t);
+                        s3 = __riscv_vfmacc_vf_f32m2(s3, qh[3][d], kf, t);
+                    }
                 }
                 // the tile's softmax, online across tiles
                 const vfloat32m2_t mvv  = __riscv_vle32_v_f32m2(mval, t);
@@ -9840,8 +9874,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             !dst->src[4] && !dst->src[6] && max_bias == 0.0f && softcap == 0.0f &&
             (!mask || (mask->ne[2] == 1 && mask->ne[3] == 1)) &&
             (uint64_t) nek1*nbk1 < (1ull << 32) && (uint64_t) nev1*nbv1 < (1ull << 32) &&
-            ggml_fa_rvv_decode_enabled()) {
-            ggml_compute_forward_flash_attn_ext_rvv_decode(params, dst);
+            ggml_fa_rvv_decode_mode() != 0) {
+            ggml_compute_forward_flash_attn_ext_rvv_decode(params, dst, ggml_fa_rvv_decode_mode());
             return;
         }
     }
