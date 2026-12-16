@@ -278,7 +278,7 @@ void gemm_kernel_i8i4_mrow_ref(size_t          blk_len,
                     _Float16 b_scale = b_scale_fp16[ci];
                     int32_t  acc     = 0;
                     if (b_zp) {
-                        acc += a_sum * b_zp[ci];
+                        acc = 0;  // the zero point is 4.4 fixed point: added below in f32
                     } else {
                         acc += a_sum * 8;
                     }
@@ -291,8 +291,9 @@ void gemm_kernel_i8i4_mrow_ref(size_t          blk_len,
                         acc += static_cast<int32_t>(a0) * static_cast<int32_t>(b0) +
                                static_cast<int32_t>(a1) * static_cast<int32_t>(b1);
                     }
+                    const float zp = b_zp ? a_sum * (b_zp[ci] / 16.0f) : 0.0f;
                     output_f16[ci + mi * NB_COLS] +=
-                        static_cast<float>(acc) * static_cast<float>(a_scale) * static_cast<float>(b_scale);
+                        (static_cast<float>(acc) + zp) * static_cast<float>(a_scale) * static_cast<float>(b_scale);
                 }
             }
 
@@ -500,7 +501,7 @@ void moe_gemm_kernel_i8i4_mrow_ref(size_t           blk_len,
                     float   b_scale = ggml_fp16_to_fp32(b_scale_fp16[ci]);
                     int32_t acc     = 0;
                     if (b_zp) {
-                        acc += a_sum * b_zp[ci];
+                        acc = 0;  // the zero point is 4.4 fixed point: added below in f32
                     } else {
                         acc += a_sum * 8;
                     }
@@ -513,7 +514,8 @@ void moe_gemm_kernel_i8i4_mrow_ref(size_t           blk_len,
                         acc += static_cast<int32_t>(a0) * static_cast<int32_t>(b0) +
                                static_cast<int32_t>(a1) * static_cast<int32_t>(b1);
                     }
-                    output[ci + mi * NB_COLS] += static_cast<float>(acc) * a_scale * b_scale;
+                    const float zp = b_zp ? a_sum * (b_zp[ci] / 16.0f) : 0.0f;
+                    output[ci + mi * NB_COLS] += (static_cast<float>(acc) + zp) * a_scale * b_scale;
                 }
             }
 
@@ -2850,11 +2852,12 @@ static void gemm_kernel_i8i4_m1(size_t          blk_len,
                 SMT_INSTR(vpack.vv)"     v16, v24, v26, 2        \n\t"
 
                 "vsetvli      t0, x0, e16, mf2        \n\t"
-                "vmul.vx      v26, v28, t2            \n\t"  // asum*zp i16*i16
+                "vwmul.vx     v24, v28, t2            \n\t"  // asum*zp i16*i16 -> i32
                 "vfwcvt.f.f.v v22, v30                \n\t"  // b_scale fp16 -> fp32
-                "vfcvt.f.x.v  v18, v26                \n\t"  // zp i16 -> fp16
-                "vsetvli      t0, x0, e16, m1         \n\t"
-                "vfwadd.vv    v20, v18, v16           \n\t"
+                "vfwcvt.f.f.v v20, v16                \n\t"  // mac result fp16 -> fp32
+                "vsetvli      t0, x0, e32, m1         \n\t"
+                "vfcvt.f.x.v  v24, v24                \n\t"  // asum*zp, exact
+                "vfmacc.vf    v20, %[ZQ], v24         \n\t"  // zp is 4.4 fixed point: + asum*zp/16
 
                 "vsetvli      t0, x0, e32, m1         \n\t"
                 // mac result * b_scale; f32*f32->f32
@@ -2877,7 +2880,8 @@ static void gemm_kernel_i8i4_m1(size_t          blk_len,
                 "_FUNC_END%=:                         \n\t"
 
                 :
-                : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
+                : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr),
+                  [ZQ] "f"(1.0f / 16)
                 : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #endif
         }
@@ -3361,6 +3365,8 @@ static void gemm_kernel_i8i4_m4(size_t          blk_len,
                 "vle16.v        v12, (%[B])     \n\t"
                 "addi           %[B], %[B], 64  \n\t"
                 "vfwcvt.f.f.v   v14, v12        \n\t"
+                "vsetvli        t0, x0, e32, m1 \n\t"
+                "vfmul.vf       v14, v14, %[ZQ] \n\t"  // zp is 4.4 fixed point: the sums are 16 times
 
                 // load zp
                 "vsetvli        t0, x0, e8, mf4 \n\t"
@@ -3418,6 +3424,10 @@ static void gemm_kernel_i8i4_m4(size_t          blk_len,
                 "vwmul.vx       v6, v10, s4     \n\t"
 
                 "vsetvli        t0, x0, e32, m1 \n\t"
+                "vsll.vi        v16, v16, 4     \n\t"
+                "vsll.vi        v17, v17, 4     \n\t"
+                "vsll.vi        v18, v18, 4     \n\t"
+                "vsll.vi        v19, v19, 4     \n\t"
                 "vadd.vv        v16, v16, v0    \n\t"
                 "vadd.vv        v17, v17, v2    \n\t"
                 "vadd.vv        v18, v18, v4    \n\t"
@@ -3452,7 +3462,7 @@ static void gemm_kernel_i8i4_m4(size_t          blk_len,
                 "vse32.v        v30, (t3)       \n\t"
                 "vse32.v        v31, (t2)       \n\t"
                 : [A] "+r"(a_data), [B] "+r"(b_data)
-                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks)
+                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks), [ZQ] "f"(1.0f / 16)
                 : "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
                   "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
                   "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3", "s1", "s2", "s3", "s4");
@@ -5457,10 +5467,10 @@ static void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
 
                 "vfwcvt.f.f.v   v18, v14                \n\t"
 
-                // +asum*zp
+                // +asum*zp/16 (zp is 4.4 fixed point)
                 "vsetvli        t0, x0, e32, m1         \n\t"
-                "vfadd.vv       v16, v16, v2            \n\t"
-                "vfadd.vv       v17, v17, v4            \n\t"
+                "vfmacc.vf      v16, %[ZQ], v2          \n\t"
+                "vfmacc.vf      v17, %[ZQ], v4          \n\t"
                 "vfmul.vv       v16, v16, v18           \n\t"
                 "vfmul.vv       v17, v17, v18           \n\t"
 
@@ -5475,7 +5485,7 @@ static void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
                 "vse32.v        v28, (%[DST0])          \n\t"
                 "vse32.v        v29, (%[DST1])          \n\t"
                 : [A0] "+r"(a_data0), [A1] "+r"(a_data1), [B] "+r"(b_data)
-                : [DST0] "r"(dst_c0), [DST1] "r"(dst_c1), [BK] "r"(k_blks)
+                : [DST0] "r"(dst_c0), [DST1] "r"(dst_c1), [BK] "r"(k_blks), [ZQ] "f"(1.0f / 16)
                 : "t0", "t1", "t2", "t3", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
                   "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
                   "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3");
@@ -5489,9 +5499,9 @@ static void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,
 // moe_m2_gemm_kernel_i8i4 fills 2 rows. A is an 8-token tile, 320 B a k-block: [f32 scale * 8]
 // [f32 sum * 8] [low nibbles] [high nibbles], each nibble image 8 rows of 16 B (k = 2 * byte +
 // nibble, low first), as the i4 tile reads it, 64-byte aligned. B as moe_m2_gemm_kernel_i8i4
-// reads it, a k-block of a 32-column panel 32 fp16 scales, 32 u8 zero points, 32 x 32 u4.
-// The same sums as that kernel, bit for bit: asum * zp is an exact integer in f32, so one
-// vfmacc.vf of f32 sum and zero point gives its vwmul, vfcvt and vfadd. Rows to c_ptr[0..7].
+// reads it, a k-block of a 32-column panel 32 fp16 scales, 32 u8 zero points (4.4 fixed point),
+// 32 x 32 u4. The same sums as that kernel, bit for bit: asum * zp is exact in f32, so one
+// vfmacc.vf of f32 sum and zero point gives its vwmul, vfcvt and vfmacc. Rows to c_ptr[0..7].
 void moe_r8_gemm_kernel_i8i4(size_t          blk_len,
                              const uint8_t * a_tile,
                              const uint8_t * quant_b_data,
@@ -5580,6 +5590,7 @@ void moe_r8_gemm_kernel_i8i4(size_t          blk_len,
             "vsetvli        t0, x0, e32, m1         \n\t"
             "vzext.vf4      v4, v5                  \n\t"
             "vfcvt.f.xu.v   v4, v4                  \n\t"
+            "vfmul.vf       v4, v4, %[ZQ]           \n\t"  // 4.4 fixed point, exact
 
             // one row a register
             "vsetvli        t0, x0, e16, m1         \n\t"
@@ -5627,7 +5638,7 @@ void moe_r8_gemm_kernel_i8i4(size_t          blk_len,
             "vse32.v        v13, (%[D7])            \n\t"
             : [A] "+r"(a_data), [B] "+r"(b_data), [BK] "+r"(bk)
             : [D0] "r"(d0), [D1] "r"(d1), [D2] "r"(d2), [D3] "r"(d3), [D4] "r"(d4), [D5] "r"(d5), [D6] "r"(d6),
-              [D7] "r"(d7)
+              [D7] "r"(d7), [ZQ] "f"(1.0f / 16)
             : "t0", "t1", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
               "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
               "v30", "v31", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "ft0", "ft1", "ft2", "ft3", "ft4",
