@@ -1570,20 +1570,122 @@ static int bf16_ime_shift(float amax) {
     return std::clamp(15 - e, -100, 100);
 }
 
+// Up to this many tokens, vfwmadot would compute mostly padding (it takes 16), so an RVV
+// product reads the panels instead.
+static constexpr int64_t bf16_ime_vec_tokens = 4;
+
 class tensor_traits_bf16_fp16 : public tensor_traits_base {
     bool work_size(int /* n_threads */, const ggml_tensor * op, size_t & size) override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
         const int64_t k = op->src[0]->ne[0];
-        const int64_t g = (ggml_nrows(op->src[1]) + 7) / 8;
-        size            = g * 8 * k * sizeof(uint16_t) + g * 8 * sizeof(float) + 64;
+        const int64_t n = ggml_nrows(op->src[1]);
+        // few tokens: 8 k fp16 a token (repeated); else a tile row of k fp16 a token, in groups of 8
+        const int64_t t = n <= bf16_ime_vec_tokens ? n : (n + 7) / 8 * 8;
+        const int64_t h = n <= bf16_ime_vec_tokens ? 8 * k * n : k * t;
+        size            = h * sizeof(uint16_t) + t * sizeof(float) + 64;
         return true;
+    }
+
+    // a token's activations from x, with its power-of-two scale (bf16_ime_shift)
+    static const float * token_row(const ggml_tensor * x, int64_t t, float & sc, float & f) {
+        const int64_t i11 = t % x->ne[1], i12 = (t / x->ne[1]) % x->ne[2], i13 = t / (x->ne[1] * x->ne[2]);
+        const float * xr = reinterpret_cast<const float *>(static_cast<const char *>(x->data) + i11 * x->nb[1] +
+                                                           i12 * x->nb[2] + i13 * x->nb[3]);
+        const int64_t k  = x->ne[0];
+        vfloat32m1_t  mx = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+        for (int64_t l = 0; l < k;) {
+            const size_t vl = __riscv_vsetvl_e32m8(k - l);
+            mx = __riscv_vfredmax_vs_f32m8_f32m1(__riscv_vfabs_v_f32m8(__riscv_vle32_v_f32m8(xr + l, vl), vl), mx, vl);
+            l += vl;
+        }
+        const int sh = bf16_ime_shift(__riscv_vfmv_f_s_f32m1_f32(mx));
+        sc           = std::ldexp(1.0f, sh);
+        f            = std::ldexp(1.0f, -sh);
+        return xr;
+    }
+
+    // Few tokens: each token's fp16 activations repeated to the panels' layout (8 copies of each
+    // 8-value chunk), so a panel's products are one elementwise vfwmacc; then each row sums its lanes.
+    static void forward_vec(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * w   = op->src[0];
+        const ggml_tensor * x   = op->src[1];
+        const int           ith = params->ith;
+        const int           nth = params->nth;
+        const int64_t       k   = w->ne[0];
+        const int64_t       m   = w->ne[1];
+        const int64_t       mp  = bf16_ime_rows_pad(w);
+        const int64_t       np  = mp / 8;
+        const int64_t       n   = ggml_nrows(x);
+        const int64_t       k8  = k / 8;
+
+        auto *       ax  = reinterpret_cast<_Float16 *>(GGML_PAD(reinterpret_cast<uintptr_t>(params->wdata), 64));
+        float *      fx  = reinterpret_cast<float *>(ax + n * 8 * k);
+        const auto * wt  = static_cast<const _Float16 *>(w->data);
+        const auto * fw  = reinterpret_cast<const float *>(static_cast<const uint16_t *>(w->data) + mp * k);
+        char *       dst = static_cast<char *>(op->data);
+
+        // each thread scales every token (one pass over k) and repeats its share of the chunks
+        const vuint16m4_t idx = __riscv_vadd_vv_u16m4(  // lane j takes value (j / 64) * 8 + j % 8
+            __riscv_vsll_vx_u16m4(__riscv_vsrl_vx_u16m4(__riscv_vid_v_u16m4(256), 6, 256), 3, 256),
+            __riscv_vand_vx_u16m4(__riscv_vid_v_u16m4(256), 7, 256), 256);
+        const int64_t     c0 = k8 * ith / nth, c1 = k8 * (ith + 1) / nth;
+        for (int64_t t = 0; t < n; t++) {
+            float         sc, f;
+            const float * xr = token_row(x, t, sc, f);
+            if (ith == 0) {
+                fx[t] = f;
+            }
+            for (int64_t c = c0; c < c1; c += 4) {
+                const int64_t       nc = std::min<int64_t>(4, c1 - c);
+                const vfloat16mf2_t h  = __riscv_vfncvt_f_f_w_f16mf2(
+                    __riscv_vfmul_vf_f32m1(__riscv_vle32_v_f32m1(xr + c * 8, nc * 8), sc, nc * 8), nc * 8);
+                __riscv_vse16_v_f16m4(ax + t * 8 * k + c * 64,
+                                      __riscv_vrgatherei16_vv_f16m4(__riscv_vlmul_ext_v_f16mf2_f16m4(h), idx, nc * 64),
+                                      nc * 64);
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        const int64_t     p0 = np * ith / nth, p1 = np * (ith + 1) / nth;
+        alignas(64) float lanes[64];
+        for (int64_t p = p0; p < p1; p++) {
+            const _Float16 * b  = wt + p * 8 * k;
+            const int64_t    r0 = p * 8;
+            for (int64_t t = 0; t < n; t++) {
+                const _Float16 * a   = ax + t * 8 * k;
+                vfloat32m8_t     acc = __riscv_vfmv_v_f_f32m8(0.0f, 256);
+                for (int64_t l = 0; l < 8 * k;) {  // 8 k is a multiple of 64, so lane j holds row (j % 64) / 8
+                    const size_t vl = __riscv_vsetvl_e16m4(8 * k - l);
+                    acc             = __riscv_vfwmacc_vv_f32m8_tu(acc, __riscv_vle16_v_f16m4(b + l, vl),
+                                                                  __riscv_vle16_v_f16m4(a + l, vl), vl);
+                    l += vl;
+                }
+                vfloat32m4_t h4 =
+                    __riscv_vfadd_vv_f32m4(__riscv_vget_v_f32m8_f32m4(acc, 0), __riscv_vget_v_f32m8_f32m4(acc, 1), 128);
+                vfloat32m2_t h2 =
+                    __riscv_vfadd_vv_f32m2(__riscv_vget_v_f32m4_f32m2(h4, 0), __riscv_vget_v_f32m4_f32m2(h4, 1), 64);
+                __riscv_vse32_v_f32m2(lanes, h2, 64);
+                float * d = reinterpret_cast<float *>(dst + t * op->nb[1]);
+                for (int64_t r = 0; r < 8 && r0 + r < m; r++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) {
+                        s += lanes[r * 8 + i];
+                    }
+                    d[r0 + r] = s * fw[r0 + r] * fx[t];
+                }
+            }
+        }
     }
 
     bool compute_forward(ggml_compute_params * params, ggml_tensor * op) override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
+        }
+        if (ggml_nrows(op->src[1]) <= bf16_ime_vec_tokens) {
+            forward_vec(params, op);
+            return true;
         }
         const ggml_tensor * w   = op->src[0];
         const ggml_tensor * x   = op->src[1];
@@ -1615,18 +1717,8 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
                 fx[t] = 0;
                 continue;
             }
-            const int64_t i11 = t % x->ne[1], i12 = (t / x->ne[1]) % x->ne[2], i13 = t / (x->ne[1] * x->ne[2]);
-            const float * xr = reinterpret_cast<const float *>(static_cast<const char *>(x->data) + i11 * x->nb[1] +
-                                                               i12 * x->nb[2] + i13 * x->nb[3]);
-            vfloat32m1_t  mx = __riscv_vfmv_v_f_f32m1(0.0f, 1);
-            for (int64_t l = 0; l < k;) {
-                const size_t vl = __riscv_vsetvl_e32m8(k - l);
-                mx = __riscv_vfredmax_vs_f32m8_f32m1(__riscv_vfabs_v_f32m8(__riscv_vle32_v_f32m8(xr + l, vl), vl), mx,
-                                                     vl);
-                l += vl;
-            }
-            const int   sh = bf16_ime_shift(__riscv_vfmv_f_s_f32m1_f32(mx));
-            const float sc = std::ldexp(1.0f, sh);
+            float         sc, f;
+            const float * xr = token_row(x, t, sc, f);
             for (int64_t l = 0; l < k;) {
                 const size_t vl = __riscv_vsetvl_e32m8(k - l);
                 vfloat32m8_t v  = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(xr + l, vl), sc, vl);
@@ -1637,7 +1729,7 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
             for (int64_t b = 0; b < k8; b++) {
                 memcpy(g + b * 64, row.data() + b * 8, 16);
             }
-            fx[t] = std::ldexp(1.0f, -sh);
+            fx[t] = f;
         }
         ggml_barrier(params->threadpool);
 
