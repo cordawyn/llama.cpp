@@ -3841,7 +3841,8 @@ static void forward_gated_delta_net_heads(const ggml_compute_params * params, gg
     const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
     const int64_t state_elems      = S_v * S_v;
     float *       attn_out_base    = (float *) op->data;
-    float *       state_out_base   = attn_out_base + attn_score_elems;
+    // fused with the state's CPY: the state goes to the cache (in place when read from there)
+    float *       state_out_base   = params->gdn_state_dst ? params->gdn_state_dst : attn_out_base + attn_score_elems;
     const float * state_in_base    = (const float *) src_state->data;
 
     const float scale = 1.0f / sqrtf((float) S_v);

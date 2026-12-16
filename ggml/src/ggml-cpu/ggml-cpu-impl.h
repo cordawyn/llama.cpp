@@ -27,6 +27,9 @@ struct ggml_compute_params {
 
     // use reference implementation
     bool use_ref;
+
+    // GATED_DELTA_NET fused with the CPY of its state: the cache view the state goes to
+    float * gdn_state_dst;
 };
 
 
