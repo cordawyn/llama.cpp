@@ -2264,6 +2264,7 @@ extern "C" {
             enum ggml_sort_order  order);
 
     // similar to ggml_top_k but implemented as `argsort` + `view`
+    // the argsort's op param 1 is k: a backend may leave the order past the first k unsorted
     GGML_API struct ggml_tensor * ggml_argsort_top_k(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
