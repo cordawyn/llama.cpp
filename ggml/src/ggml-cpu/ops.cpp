@@ -11669,7 +11669,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
     float * attn_out_base  = (float *)dst->data;
-    float * state_out_base = (float *)dst->data + attn_score_elems;
+    // fused with the state's CPY (K == 1, no replay): the state goes to the cache, see ggml_cpu_try_fuse_gdn_cache
+    float * state_out_base = params->gdn_state_dst ? params->gdn_state_dst : (float *)dst->data + attn_score_elems;
 
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
@@ -11702,7 +11703,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        if (s_out != s_in) { // the same when the state is updated in its cache cell
+            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        }
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];

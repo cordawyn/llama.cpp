@@ -3404,6 +3404,68 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+// GATED_DELTA_NET, then the CPY of its final state into the recurrent cache: the op writes the
+// state into the cache view itself, and the CPY is skipped. Only views may come between them.
+// One token's copies took 0.2 ms a layer on the BPI-SM10 (2 MB each).
+static int ggml_cpu_try_fuse_gdn_cache(
+        const struct ggml_cgraph * cgraph,
+        const int node_n,
+        const struct ggml_compute_params * params) {
+    struct ggml_tensor * gdn = cgraph->nodes[node_n];
+
+    // one snapshot slot, no replay; the state tail is not written, so no one else may read it
+    if (gdn->type != GGML_TYPE_F32 || gdn->src[0]->type != GGML_TYPE_F32 ||
+        ggml_get_op_params_i32(gdn, 0) != 1 || gdn->src[6] != NULL ||
+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, node_n) != 2) {
+        return 0;
+    }
+
+    const struct ggml_tensor * v     = gdn->src[2];
+    const struct ggml_tensor * state = gdn->src[5];
+    const int64_t S_v = v->ne[0], H = v->ne[1], n_tokens = v->ne[2], n_seqs = v->ne[3];
+    const size_t  tail_off    = sizeof(float) * S_v * H * n_tokens * n_seqs;
+    const size_t  state_bytes = sizeof(float) * S_v * S_v * H * n_seqs;
+
+    int j = node_n + 1;
+    while (j < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[j]->op)) {
+        j++;
+    }
+    if (j == cgraph->n_nodes) {
+        return 0;
+    }
+    const struct ggml_tensor * cpy = cgraph->nodes[j];
+    if (cpy->op != GGML_OP_CPY || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+
+    const struct ggml_tensor * src = cpy->src[0]; // the view of the state tail
+    struct ggml_tensor *       to  = cpy->src[1]; // the cache's view
+    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
+        !ggml_is_contiguous(src) || ggml_nbytes(src) != state_bytes) {
+        return 0;
+    }
+    for (int i = node_n + 1; i < j; i++) {
+        if (cgraph->nodes[i] == src && ggml_node_get_use_count(cgraph, i) != 1) {
+            return 0;
+        }
+    }
+    if (to->type != GGML_TYPE_F32 || !ggml_is_contiguous(to) || ggml_nbytes(to) != state_bytes) {
+        return 0;
+    }
+
+    // the state read in place from the same cells, or from elsewhere: never a partial overlap
+    const char * in  = (const char *) state->data;
+    const char * out = (const char *) to->data;
+    if (in != out && in < out + state_bytes && out < in + ggml_nbytes(state)) {
+        return 0;
+    }
+
+    struct ggml_compute_params p = *params;
+    p.gdn_state_dst = (float *) to->data;
+    ggml_compute_forward(&p, gdn);
+    return j - node_n;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3435,6 +3497,10 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_GATED_DELTA_NET) {
+        return ggml_cpu_try_fuse_gdn_cache(cgraph, node_n, params);
+    }
+
     return 0;
 }
 
@@ -3464,6 +3530,7 @@ static void ggml_graph_compute_spert_kernel(int ith, int nth, void * user_data) 
         /*.wdata      =*/ cplan->work_data,
         /*.threadpool =*/ &sctx->tp,  // shared: gives ops access to current_chunk
         /*.use_ref    =*/ cplan->use_ref,
+        /*.gdn_state_dst =*/ NULL,
     };
     
     // Traverse the entire graph (same logic as ggml_graph_compute_thread)
@@ -3718,6 +3785,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.wdata      =*/ cplan->work_data,
         /*.threadpool =*/ tp,
         /*.use_ref    =*/ cplan->use_ref,
+        /*.gdn_state_dst =*/ NULL,
     };
 
 #ifdef GGML_USE_OPENMP
