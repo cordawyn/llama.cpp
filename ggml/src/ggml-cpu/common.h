@@ -101,6 +101,27 @@ static std::pair<int64_t, int64_t> get_thread_range(const struct ggml_compute_pa
     return {ir0, ir1};
 }
 
+// This thread's part of an element-wise op over nr rows of nc elements: rows [ir0, ir1), and in
+// each the columns [c0, c1). By rows, as get_thread_range; with fewer rows than threads (one
+// token) every thread takes every row, and its columns in blocks of 64 elements.
+struct ggml_thread_part {
+    int64_t ir0, ir1, c0, c1;
+};
+
+static ggml_thread_part get_thread_part(const struct ggml_compute_params * params, int64_t nr, int64_t nc) {
+    const int64_t nth = params->nth;
+    const int64_t ith = params->ith;
+    if (nr >= nth || nc < 2*64) {
+        const int64_t dr  = (nr + nth - 1)/nth;
+        const int64_t ir0 = MIN(nr, dr*ith);
+        return {ir0, MIN(ir0 + dr, nr), 0, nc};
+    }
+    const int64_t nblk = (nc + 63)/64;
+    const int64_t db   = (nblk + nth - 1)/nth;
+    const int64_t c0   = MIN(nc, 64*db*ith);
+    return {0, nr, c0, MIN(nc, c0 + 64*db)};
+}
+
 struct ggml_fa_tile_config {
     static constexpr size_t Q  = GGML_FA_TILE_Q;
     static constexpr size_t KV = GGML_FA_TILE_KV;
