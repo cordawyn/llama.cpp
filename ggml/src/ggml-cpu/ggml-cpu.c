@@ -3568,6 +3568,8 @@ static void ggml_graph_compute_spert_kernel(int ith, int nth, void * user_data) 
 #define GGML_OP_TIMES_N (GGML_OP_COUNT*GGML_TYPE_COUNT)
 
 static bool                ggml_op_times_on;
+static bool                ggml_op_times_faults; // GGML_OP_TIMES=2: major page faults too, a syscall a node
+static uint64_t            ggml_op_times_graph_flt[2];
 static int                 ggml_op_times_nth;
 static atomic_uint_fast64_t ggml_op_times_busy[2][GGML_OP_TIMES_N];
 static uint64_t            ggml_op_times_wall[2][GGML_OP_TIMES_N];
@@ -3582,14 +3584,14 @@ struct ggml_op_times_weight {
     char     name[64];
     int      type;
     int64_t  k, m;
-    uint64_t calls, wall_us;
+    uint64_t calls, wall_us, faults;
     double   macs, cols;  // multiply-adds; activation columns, each expert's counted
 };
 
 static struct ggml_op_times_weight ggml_op_times_w[2][GGML_OP_TIMES_W];
 
 // thread 0 only
-static void ggml_op_times_weight_add(int cls, const struct ggml_tensor * node, uint64_t wall_us) {
+static void ggml_op_times_weight_add(int cls, const struct ggml_tensor * node, uint64_t wall_us, uint64_t faults) {
     if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
         return;
     }
@@ -3619,6 +3621,7 @@ static void ggml_op_times_weight_add(int cls, const struct ggml_tensor * node, u
         }
         e->calls++;
         e->wall_us += wall_us;
+        e->faults  += faults;
         e->cols    += cols;
         e->macs    += cols*w->ne[0]*w->ne[1];
         return;
@@ -3632,7 +3635,7 @@ static void ggml_op_times_weight_add(int cls, const struct ggml_tensor * node, u
 struct ggml_op_times_node {
     char     name[48];
     int      op, type;
-    uint64_t calls, wall_us;
+    uint64_t calls, wall_us, faults;
 };
 
 static struct ggml_op_times_node ggml_op_times_nodes[2][GGML_OP_TIMES_NODES];
@@ -3640,7 +3643,7 @@ static uint64_t ggml_op_times_small_n[2], ggml_op_times_small_us[2], ggml_op_tim
 static uint64_t ggml_op_times_barrier_us[2];
 
 // thread 0 only
-static void ggml_op_times_node_add(int cls, const struct ggml_tensor * node, uint64_t wall_us) {
+static void ggml_op_times_node_add(int cls, const struct ggml_tensor * node, uint64_t wall_us, uint64_t faults) {
     ggml_op_times_nodes_n[cls]++;
     if (wall_us < 100) {
         ggml_op_times_small_n[cls]++;
@@ -3671,6 +3674,7 @@ static void ggml_op_times_node_add(int cls, const struct ggml_tensor * node, uin
         }
         e->calls++;
         e->wall_us += wall_us;
+        e->faults  += faults;
         return;
     }
 }
@@ -3701,6 +3705,9 @@ static void ggml_op_times_print(void) {
         const double g = (double) ggml_op_times_graphs[c];
         fprintf(stderr, "\nop times, %s: %" PRIu64 " graphs, %.2f ms a graph, %d threads\n",
                 names[c], ggml_op_times_graphs[c], ggml_op_times_graph_us[c]/g/1e3, ggml_op_times_nth);
+        if (ggml_op_times_faults) {
+            fprintf(stderr, "major page faults: %.1f a graph\n", ggml_op_times_graph_flt[c]/g);
+        }
         fprintf(stderr, "%-22s %-6s %10s %10s %10s %6s\n", "op", "src0", "calls/gr", "wall ms/gr", "busy ms/gr", "eff");
         for (;;) {
             int best = -1;
@@ -3720,7 +3727,8 @@ static void ggml_op_times_print(void) {
             ggml_op_times_calls[c][best] = 0;
         }
         fprintf(stderr, "\nmatrix products by weight, %s\n", names[c]);
-        fprintf(stderr, "%-32s %-6s %6s %7s %8s %9s %10s %8s\n", "weight", "type", "k", "m", "calls/gr", "cols/call", "wall ms/gr", "GOP/s");
+        fprintf(stderr, "%-32s %-6s %6s %7s %8s %9s %10s %8s%s\n", "weight", "type", "k", "m", "calls/gr", "cols/call", "wall ms/gr", "GOP/s",
+                ggml_op_times_faults ? "   flt/gr" : "");
         for (;;) {
             struct ggml_op_times_weight * best = NULL;
             for (int i = 0; i < GGML_OP_TIMES_W && ggml_op_times_w[c][i].calls; i++) {
@@ -3732,15 +3740,20 @@ static void ggml_op_times_print(void) {
             if (best == NULL) {
                 break;
             }
-            fprintf(stderr, "%-32s %-6s %6" PRId64 " %7" PRId64 " %8.1f %9.1f %10.3f %8.1f\n",
+            fprintf(stderr, "%-32s %-6s %6" PRId64 " %7" PRId64 " %8.1f %9.1f %10.3f %8.1f",
                     best->name, ggml_type_name((enum ggml_type) best->type), best->k, best->m,
                     best->calls/g, best->cols/best->calls, best->wall_us/g/1e3, 2.0*best->macs/best->wall_us*1e-3);
+            if (ggml_op_times_faults) {
+                fprintf(stderr, " %8.1f", best->faults/g);
+            }
+            fprintf(stderr, "\n");
             best->wall_us = 0;
         }
         fprintf(stderr, "\nother ops by node name, %s: %.1f nodes a graph, %.1f under 0.1 ms taking %.3f ms; "
                 "thread 0 at barriers %.3f ms\n", names[c], ggml_op_times_nodes_n[c]/g,
                 ggml_op_times_small_n[c]/g, ggml_op_times_small_us[c]/g/1e3, ggml_op_times_barrier_us[c]/g/1e3);
-        fprintf(stderr, "%-36s %-22s %-6s %8s %10s %8s\n", "node", "op", "src0", "calls/gr", "wall ms/gr", "us/call");
+        fprintf(stderr, "%-36s %-22s %-6s %8s %10s %8s%s\n", "node", "op", "src0", "calls/gr", "wall ms/gr", "us/call",
+                ggml_op_times_faults ? "   flt/gr" : "");
         for (int shown = 0; shown < 40; shown++) {
             struct ggml_op_times_node * best = NULL;
             for (int i = 0; i < GGML_OP_TIMES_NODES && ggml_op_times_nodes[c][i].calls; i++) {
@@ -3752,18 +3765,38 @@ static void ggml_op_times_print(void) {
             if (best == NULL) {
                 break;
             }
-            fprintf(stderr, "%-36s %-22s %-6s %8.1f %10.3f %8.1f\n", best->name[0] ? best->name : "(unnamed)",
+            fprintf(stderr, "%-36s %-22s %-6s %8.1f %10.3f %8.1f", best->name[0] ? best->name : "(unnamed)",
                     ggml_op_name((enum ggml_op) best->op), ggml_type_name((enum ggml_type) best->type),
                     best->calls/g, best->wall_us/g/1e3, (double) best->wall_us/best->calls);
+            if (ggml_op_times_faults) {
+                fprintf(stderr, " %8.1f", best->faults/g);
+            }
+            fprintf(stderr, "\n");
             best->wall_us = 0;
         }
     }
+}
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
+// the process's major page faults so far (Linux), else 0
+static uint64_t ggml_op_times_majflt(void) {
+#if defined(__linux__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return (uint64_t) ru.ru_majflt;
+    }
+#endif
+    return 0;
 }
 
 // called once, from ggml_cpu_init
 static void ggml_op_times_init(void) {
     const char * e = getenv("GGML_OP_TIMES");
     ggml_op_times_on = e && atoi(e);
+    ggml_op_times_faults = e && atoi(e) >= 2;
     if (ggml_op_times_on) {
         atexit(ggml_op_times_print);
     }
@@ -3798,6 +3831,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const int  op_times_cls = op_times ? ggml_op_times_class(cgraph) : 0;
     const uint64_t op_times_start = op_times ? ggml_time_us() : 0;
     uint64_t op_times_prev = op_times_start;
+    const bool op_times_flt = op_times && ggml_op_times_faults && state->ith == 0;
+    const uint64_t op_times_flt_start = op_times_flt ? ggml_op_times_majflt() : 0;
+    uint64_t op_times_flt_prev = op_times_flt_start;
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -3844,11 +3880,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             atomic_fetch_add(&ggml_op_times_busy[op_times_cls][key], op_times_t1 - op_times_t0);
             if (state->ith == 0) {
                 const uint64_t t = ggml_time_us();
+                const uint64_t flt = op_times_flt ? ggml_op_times_majflt() : 0;
                 ggml_op_times_wall[op_times_cls][key] += t - op_times_prev;
                 ggml_op_times_calls[op_times_cls][key]++;
-                ggml_op_times_weight_add(op_times_cls, node, t - op_times_prev);
-                ggml_op_times_node_add(op_times_cls, node, t - op_times_prev);
+                ggml_op_times_weight_add(op_times_cls, node, t - op_times_prev, flt - op_times_flt_prev);
+                ggml_op_times_node_add(op_times_cls, node, t - op_times_prev, flt - op_times_flt_prev);
                 op_times_prev = t;
+                op_times_flt_prev = flt;
             }
         }
     }
@@ -3856,6 +3894,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     if (op_times && state->ith == 0) {
         ggml_op_times_graphs[op_times_cls]++;
         ggml_op_times_graph_us[op_times_cls] += ggml_time_us() - op_times_start;
+        if (op_times_flt) {
+            ggml_op_times_graph_flt[op_times_cls] += ggml_op_times_majflt() - op_times_flt_start;
+        }
         ggml_op_times_nth = params.nth;
     }
 
