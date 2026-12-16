@@ -8864,6 +8864,10 @@ static void ggml_compute_forward_argsort_f32(
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
+    // ggml_argsort_top_k: only the first k need sorting
+    const int32_t k_hint = ggml_get_op_params_i32(dst, 1);
+    const int64_t k      = k_hint > 0 && k_hint < ne0 ? k_hint : ne0;
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
@@ -8875,11 +8879,11 @@ static void ggml_compute_forward_argsort_f32(
 
         switch (order) {
             case GGML_SORT_ORDER_ASC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_ASC>{src_data});
+                std::partial_sort(dst_data, dst_data + k, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_ASC>{src_data});
                 break;
 
             case GGML_SORT_ORDER_DESC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
+                std::partial_sort(dst_data, dst_data + k, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
                 break;
 
             default:
@@ -8941,7 +8945,10 @@ static void ggml_compute_forward_top_k_f32(
             tmp[j] = j;
         }
 
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        // the order is not important: a selection, linear rather than n log k
+        if (top_k > 0 && top_k < ne00) {
+            std::nth_element(tmp, tmp + top_k - 1, tmp + ne00, cmp_top_k{src_data});
+        }
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
@@ -12267,7 +12274,15 @@ void ggml_compute_forward_top_k_mask(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    for (int64_t ir = ith; ir < n_rows; ir += nth) {
+    // Fewer rows than threads (decoding): every thread takes every row, and in it the cells
+    // [c0, c1); it fills them and keeps the picks that fall there.
+    const bool split = n_rows < nth;
+    const int64_t dc = split ? (n_kv + nth - 1)/nth : n_kv;
+    const int64_t c0 = split ? std::min<int64_t>(n_kv, ith*dc) : 0;
+    const int64_t c1 = std::min<int64_t>(n_kv, c0 + dc);
+    GGML_ASSERT(ts == 2 || ts == 4);
+
+    for (int64_t ir = split ? 0 : ith; ir < n_rows; ir += split ? 1 : nth) {
         const int64_t i1 = ir % ne1;
         const int64_t i2 = (ir / ne1) % ne2;
         const int64_t i3 = ir / (ne1*ne2);
@@ -12278,18 +12293,22 @@ void ggml_compute_forward_top_k_mask(
 
         if (dst->type == GGML_TYPE_F16) {
             const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
-            for (int64_t c = 0; c < n_kv; ++c) {
+            for (int64_t c = c0; c < c1; ++c) {
                 ((ggml_fp16_t *) dst_row)[c] = ninf;
             }
         } else {
-            for (int64_t c = 0; c < n_kv; ++c) {
+            for (int64_t c = c0; c < c1; ++c) {
                 ((float *) dst_row)[c] = -INFINITY;
             }
         }
 
         auto keep = [&](int32_t c) {
-            if (c >= 0 && c < n_kv) {
-                memcpy(dst_row + c*ts, mask_row + c*ts, ts);
+            if (c >= c0 && c < c1) {
+                if (ts == 2) {
+                    ((uint16_t *) dst_row)[c] = ((const uint16_t *) mask_row)[c];
+                } else {
+                    ((uint32_t *) dst_row)[c] = ((const uint32_t *) mask_row)[c];
+                }
             }
         };
 
