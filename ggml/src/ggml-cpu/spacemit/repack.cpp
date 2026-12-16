@@ -54,7 +54,8 @@ template <int K, int N> struct block {
 
 template <int K, int N> struct block_with_zp {
     ggml_half d[N];                         // deltas for N qK_1 blocks
-    uint8_t   zp[N];                        // zero points for N qK_1 blocks
+    uint8_t   zp[N];                        // zero points for N qK_1 blocks; in block_q4_1x32, 16 times the
+                                            // zero point (4 fraction bits, Q4_1_ZP_ONE), the others whole
     uint8_t   qs[(QK_0<K>() * N * K) / 8];  // quants for N qK_1 blocks
 };
 
@@ -319,6 +320,10 @@ static block_q4_0x32 make_block_q4_0x32(block_q4_0 * in, unsigned int blck_size_
     return out;
 }
 
+// The IME2 kernels read block_q4_1x32's zero point as 4.4 fixed point: a whole one moved each
+// block's weights by up to half a step (Q4_K's minimum over its scale is rarely whole).
+static constexpr float Q4_1_ZP_ONE = 16.0f;
+
 static block_q4_1x32 make_block_q4_1x32(block_q4_1 * in, unsigned int blck_size_interleave) {
     block_q4_1x32 out;
     GGML_ASSERT(QK4_1 / blck_size_interleave == 1);
@@ -327,8 +332,8 @@ static block_q4_1x32 make_block_q4_1x32(block_q4_1 * in, unsigned int blck_size_
     for (int i = 0; i < 32; i++) {
         float d   = GGML_FP16_TO_FP32(in[i].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d);
         float m   = GGML_FP16_TO_FP32(in[i].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.m);
-        float mid = -std::nearbyintf(m / d);
-        mid       = std::min(15.0f, std::max(0.0f, mid));
+        float mid = std::nearbyintf(-m / d * Q4_1_ZP_ONE);
+        mid       = std::min(255.0f, std::max(0.0f, mid));
         out.d[i]  = GGML_FP32_TO_FP16(d);
         out.zp[i] = static_cast<uint8_t>(mid);
     }
@@ -908,7 +913,7 @@ static int repack_q4_1_to_q4_1_32_bl(ggml_tensor *              t,
         for (int64_t x = 0; x < nblocks; x++) {
             const block_q4_1 * col_src = src + x;
 
-            // --- 1) Gather d and m, compute zp = clamp(nearbyint(-m/d), 0, 15) ---
+            // --- 1) Gather d and m, compute zp = clamp(nearbyint(-m/d * 16), 0, 255) (4.4 fixed point) ---
             // block_q4_1 layout: [d(f16), m(f16), qs[16]]
             // d is at byte offset 0, m is at byte offset 2 from each block start
             {
@@ -938,14 +943,15 @@ static int repack_q4_1_to_q4_1_32_bl(ggml_tensor *              t,
                     vfloat16m1_t v_ratio = __riscv_vfdiv_vv_f16m1(v_neg_m, vd_f16, vl);
 
                     // Convert to f32 for nearbyint, then clamp
-                    vfloat32m2_t v_ratio_f32 = __riscv_vfwcvt_f_f_v_f32m2(v_ratio, vl);
+                    vfloat32m2_t v_ratio_f32 =
+                        __riscv_vfmul_vf_f32m2(__riscv_vfwcvt_f_f_v_f32m2(v_ratio, vl), Q4_1_ZP_ONE, vl);
 
                     // Use integer rounding: convert f32 -> int (rounds to nearest)
                     vint32m2_t v_zp_i32 = __riscv_vfcvt_x_f_v_i32m2(v_ratio_f32, vl);
 
-                    // clamp to [0, 15]
+                    // clamp to [0, 255]
                     v_zp_i32 = __riscv_vmax_vx_i32m2(v_zp_i32, 0, vl);
-                    v_zp_i32 = __riscv_vmin_vx_i32m2(v_zp_i32, 15, vl);
+                    v_zp_i32 = __riscv_vmin_vx_i32m2(v_zp_i32, 255, vl);
 
                     // narrow i32 -> u8
                     vint16m1_t  v_zp_i16 = __riscv_vncvt_x_x_w_i16m1(v_zp_i32, vl);
