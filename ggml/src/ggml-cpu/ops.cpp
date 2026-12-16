@@ -9596,14 +9596,14 @@ static void ggml_flash_attn_ext_reduce_partials(
 }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
-// One-token flash attention over a bf16 cache, for RVV, off by default. GGML_RV_FA_DECODE=1
-// scores a tile's rows by indexed loads down K's columns: on the BPI-SM10's A100s it took
-// 146 ns a row and head against the generic path's 90 (the indexed loads, most likely).
-// GGML_RV_FA_DECODE=2 loads each kept K row contiguously instead, once for the four heads,
-// with a reduction per row and head.
+// One-token flash attention over a bf16 cache, for RVV. By default (GGML_RV_FA_DECODE=2) each
+// kept K row is loaded contiguously, once for the four heads, with a reduction per row and
+// head: on the BPI-SM10's A100s, at depth 4096, 13.4 ms a token against the generic path's 28.5.
+// GGML_RV_FA_DECODE=1 scores a tile's rows by indexed loads down K's columns instead (146 ns a
+// row and head against the generic path's 90); GGML_RV_FA_DECODE=0 leaves it to the generic path.
 static int ggml_fa_rvv_decode_mode() {
     const char * e = getenv("GGML_RV_FA_DECODE");
-    return e != nullptr ? atoi(e) : 0;
+    return e != nullptr ? atoi(e) : 2;
 }
 
 // Each thread takes a share of the KV columns (the mask's, or the row list's), for every query
