@@ -3424,6 +3424,56 @@ static void ggml_op_times_weight_add(int cls, const struct ggml_tensor * node, u
     }
 }
 
+// The other ops by node name, without the layer ("-N"), op and src0 type; and how many nodes
+// took under 0.1 ms (wall), and how long thread 0 waited at the barriers.
+#define GGML_OP_TIMES_NODES 256
+
+struct ggml_op_times_node {
+    char     name[48];
+    int      op, type;
+    uint64_t calls, wall_us;
+};
+
+static struct ggml_op_times_node ggml_op_times_nodes[2][GGML_OP_TIMES_NODES];
+static uint64_t ggml_op_times_small_n[2], ggml_op_times_small_us[2], ggml_op_times_nodes_n[2];
+static uint64_t ggml_op_times_barrier_us[2];
+
+// thread 0 only
+static void ggml_op_times_node_add(int cls, const struct ggml_tensor * node, uint64_t wall_us) {
+    ggml_op_times_nodes_n[cls]++;
+    if (wall_us < 100) {
+        ggml_op_times_small_n[cls]++;
+        ggml_op_times_small_us[cls] += wall_us;
+    }
+    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+        return;
+    }
+    char name[48];
+    snprintf(name, sizeof(name), "%.47s", node->name);
+    char * dash = strrchr(name, '-');
+    if (dash && dash[1] >= '0' && dash[1] <= '9') {
+        *dash = '\0';
+    }
+    // ggml names the unnamed nodes node_N: pooled, by op
+    if (strncmp(name, "node_", 5) == 0 && name[5] >= '0' && name[5] <= '9') {
+        name[0] = '\0';
+    }
+    const int type = node->src[0] ? (int) node->src[0]->type : 0;
+    for (int i = 0; i < GGML_OP_TIMES_NODES; i++) {
+        struct ggml_op_times_node * e = &ggml_op_times_nodes[cls][i];
+        if (e->calls == 0) {
+            memcpy(e->name, name, sizeof(e->name));
+            e->op   = node->op;
+            e->type = type;
+        } else if (e->op != (int) node->op || e->type != type || strcmp(e->name, name) != 0) {
+            continue;
+        }
+        e->calls++;
+        e->wall_us += wall_us;
+        return;
+    }
+}
+
 static int ggml_op_times_key(const struct ggml_tensor * node) {
     return node->op*GGML_TYPE_COUNT + (node->src[0] ? node->src[0]->type : 0);
 }
@@ -3484,6 +3534,26 @@ static void ggml_op_times_print(void) {
             fprintf(stderr, "%-32s %-6s %6" PRId64 " %7" PRId64 " %8.1f %9.1f %10.3f %8.1f\n",
                     best->name, ggml_type_name((enum ggml_type) best->type), best->k, best->m,
                     best->calls/g, best->cols/best->calls, best->wall_us/g/1e3, 2.0*best->macs/best->wall_us*1e-3);
+            best->wall_us = 0;
+        }
+        fprintf(stderr, "\nother ops by node name, %s: %.1f nodes a graph, %.1f under 0.1 ms taking %.3f ms; "
+                "thread 0 at barriers %.3f ms\n", names[c], ggml_op_times_nodes_n[c]/g,
+                ggml_op_times_small_n[c]/g, ggml_op_times_small_us[c]/g/1e3, ggml_op_times_barrier_us[c]/g/1e3);
+        fprintf(stderr, "%-36s %-22s %-6s %8s %10s %8s\n", "node", "op", "src0", "calls/gr", "wall ms/gr", "us/call");
+        for (int shown = 0; shown < 40; shown++) {
+            struct ggml_op_times_node * best = NULL;
+            for (int i = 0; i < GGML_OP_TIMES_NODES && ggml_op_times_nodes[c][i].calls; i++) {
+                struct ggml_op_times_node * e = &ggml_op_times_nodes[c][i];
+                if (e->wall_us && (best == NULL || e->wall_us > best->wall_us)) {
+                    best = e;
+                }
+            }
+            if (best == NULL) {
+                break;
+            }
+            fprintf(stderr, "%-36s %-22s %-6s %8.1f %10.3f %8.1f\n", best->name[0] ? best->name : "(unnamed)",
+                    ggml_op_name((enum ggml_op) best->op), ggml_type_name((enum ggml_type) best->type),
+                    best->calls/g, best->wall_us/g/1e3, (double) best->wall_us/best->calls);
             best->wall_us = 0;
         }
     }
@@ -3564,6 +3634,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+        if (op_times && state->ith == 0) {
+            ggml_op_times_barrier_us[op_times_cls] += ggml_time_us() - op_times_t1;
+        }
 
         if (op_times) {
             const int key = ggml_op_times_key(node);
@@ -3573,6 +3646,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 ggml_op_times_wall[op_times_cls][key] += t - op_times_prev;
                 ggml_op_times_calls[op_times_cls][key]++;
                 ggml_op_times_weight_add(op_times_cls, node, t - op_times_prev);
+                ggml_op_times_node_add(op_times_cls, node, t - op_times_prev);
                 op_times_prev = t;
             }
         }
