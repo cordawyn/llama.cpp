@@ -10387,23 +10387,44 @@ static void ggml_compute_forward_ssm_conv_t(
                             t0;
                         const float * c = (const float *) ((const char *) src1->data + (c0 + ci) * src1->nb[1]);
                         float *       o = tile[ci];
+                        // the same sum, in the same order and with the same fused rounding, as
+                        // the loop below
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+                        for (int t = 0, vl; t < tn; t += vl) {
+                            vl              = __riscv_vsetvl_e32m4(tn - t);
+                            vfloat32m4_t va = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                            for (int i0 = 0; i0 < nc; ++i0) {
+                                va = __riscv_vfmacc_vf_f32m4(va, c[i0], __riscv_vle32_v_f32m4(s + t + i0, vl), vl);
+                            }
+                            __riscv_vse32_v_f32m4(o + t, va, vl);
+                        }
+#else
                         for (int t = 0; t < tn; ++t) {
                             o[t] = 0.0f;
                         }
-                        // the same sum, in the same order, as the loop below
                         for (int i0 = 0; i0 < nc; ++i0) {
                             const float w = c[i0];
                             for (int t = 0; t < tn; ++t) {
                                 o[t] += s[t + i0] * w;
                             }
                         }
+#endif
                     }
                     for (int t = 0; t < tn; ++t) {
                         float * x =
                             (float *) ((char *) dst->data + c0 * dst->nb[0] + (t0 + t) * dst->nb[1] + i3 * dst->nb[2]);
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+                        // a column of the tile: one token's outputs for the tile's channels
+                        for (int ci = 0, vl; ci < cn; ci += vl) {
+                            vl = __riscv_vsetvl_e32m4(cn - ci);
+                            __riscv_vse32_v_f32m4(x + ci, __riscv_vlse32_v_f32m4(&tile[ci][t], TB * sizeof(float), vl),
+                                                  vl);
+                        }
+#else
                         for (int ci = 0; ci < cn; ++ci) {
                             x[ci] = tile[ci][t];
                         }
+#endif
                     }
                 }
             }
