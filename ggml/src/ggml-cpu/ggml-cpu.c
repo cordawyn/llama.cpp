@@ -3565,11 +3565,19 @@ static void ggml_graph_compute_spert_kernel(int ith, int nth, void * user_data) 
 // Graphs that decode one token are kept apart from the rest.
 // wall: thread 0's time from the previous barrier to this op's barrier.
 // busy: the time each thread spent in the op, summed over threads.
+// The first graph of each kind (llama-bench's warm-up, the first touch of mapped weights) is
+// timed whole and left out of the tables. Major page faults are counted a graph; with
+// GGML_OP_TIMES=2 also a node.
 #define GGML_OP_TIMES_N (GGML_OP_COUNT*GGML_TYPE_COUNT)
 
 static bool                ggml_op_times_on;
 static bool                ggml_op_times_faults; // GGML_OP_TIMES=2: major page faults too, a syscall a node
 static uint64_t            ggml_op_times_graph_flt[2];
+static uint64_t            ggml_op_times_seen[2];      // graphs of the kind, the first included
+static uint64_t            ggml_op_times_first_us[2];
+static uint64_t            ggml_op_times_first_flt[2];
+static uint64_t            ggml_op_times_flt_graphs[2]; // graphs after the first with any fault
+static uint64_t            ggml_op_times_flt_max[2];
 static int                 ggml_op_times_nth;
 static atomic_uint_fast64_t ggml_op_times_busy[2][GGML_OP_TIMES_N];
 static uint64_t            ggml_op_times_wall[2][GGML_OP_TIMES_N];
@@ -3699,15 +3707,19 @@ static int ggml_op_times_class(const struct ggml_cgraph * cgraph) {
 static void ggml_op_times_print(void) {
     static const char * names[2] = { "single-token graphs", "other graphs" };
     for (int c = 0; c < 2; c++) {
+        if (ggml_op_times_seen[c] == 0) {
+            continue;
+        }
+        fprintf(stderr, "\nop times, %s: the first, left out below: %.2f ms, %" PRIu64 " major page faults\n",
+                names[c], ggml_op_times_first_us[c]/1e3, ggml_op_times_first_flt[c]);
         if (ggml_op_times_graphs[c] == 0) {
             continue;
         }
         const double g = (double) ggml_op_times_graphs[c];
-        fprintf(stderr, "\nop times, %s: %" PRIu64 " graphs, %.2f ms a graph, %d threads\n",
+        fprintf(stderr, "op times, %s: %" PRIu64 " graphs after it, %.2f ms a graph, %d threads\n",
                 names[c], ggml_op_times_graphs[c], ggml_op_times_graph_us[c]/g/1e3, ggml_op_times_nth);
-        if (ggml_op_times_faults) {
-            fprintf(stderr, "major page faults: %.1f a graph\n", ggml_op_times_graph_flt[c]/g);
-        }
+        fprintf(stderr, "major page faults: %.1f a graph, in %" PRIu64 " graphs, at most %" PRIu64 "\n",
+                ggml_op_times_graph_flt[c]/g, ggml_op_times_flt_graphs[c], ggml_op_times_flt_max[c]);
         fprintf(stderr, "%-22s %-6s %10s %10s %10s %6s\n", "op", "src0", "calls/gr", "wall ms/gr", "busy ms/gr", "eff");
         for (;;) {
             int best = -1;
@@ -3827,12 +3839,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
-    const bool op_times = ggml_op_times_on;
-    const int  op_times_cls = op_times ? ggml_op_times_class(cgraph) : 0;
-    const uint64_t op_times_start = op_times ? ggml_time_us() : 0;
+    const bool op_times_any = ggml_op_times_on;
+    const int  op_times_cls = op_times_any ? ggml_op_times_class(cgraph) : 0;
+    // the tables leave out each kind's first graph
+    const bool op_times = op_times_any && ggml_op_times_seen[op_times_cls] > 0;
+    const uint64_t op_times_start = op_times_any ? ggml_time_us() : 0;
     uint64_t op_times_prev = op_times_start;
     const bool op_times_flt = op_times && ggml_op_times_faults && state->ith == 0;
-    const uint64_t op_times_flt_start = op_times_flt ? ggml_op_times_majflt() : 0;
+    const uint64_t op_times_flt_start = op_times_any && state->ith == 0 ? ggml_op_times_majflt() : 0;
     uint64_t op_times_flt_prev = op_times_flt_start;
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
@@ -3891,11 +3905,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
     }
 
-    if (op_times && state->ith == 0) {
-        ggml_op_times_graphs[op_times_cls]++;
-        ggml_op_times_graph_us[op_times_cls] += ggml_time_us() - op_times_start;
-        if (op_times_flt) {
-            ggml_op_times_graph_flt[op_times_cls] += ggml_op_times_majflt() - op_times_flt_start;
+    if (op_times_any && state->ith == 0) {
+        const uint64_t us  = ggml_time_us() - op_times_start;
+        const uint64_t flt = ggml_op_times_majflt() - op_times_flt_start;
+        if (ggml_op_times_seen[op_times_cls]++ == 0) {
+            ggml_op_times_first_us[op_times_cls]  = us;
+            ggml_op_times_first_flt[op_times_cls] = flt;
+        } else {
+            ggml_op_times_graphs[op_times_cls]++;
+            ggml_op_times_graph_us[op_times_cls] += us;
+            ggml_op_times_graph_flt[op_times_cls] += flt;
+            ggml_op_times_flt_graphs[op_times_cls] += flt > 0;
+            ggml_op_times_flt_max[op_times_cls] = MAX(ggml_op_times_flt_max[op_times_cls], flt);
         }
         ggml_op_times_nth = params.nth;
     }
