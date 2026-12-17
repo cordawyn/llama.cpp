@@ -1547,16 +1547,12 @@ static int bf16_ime_shift(float amax) {
 static constexpr int64_t bf16_ime_vec_tokens = 4;
 
 class tensor_traits_bf16_fp16 : public tensor_traits_base {
-    bool work_size(int n_threads, const ggml_tensor * op, size_t & size) override {
+    bool work_size(int /* n_threads */, const ggml_tensor * op, size_t & size) override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
         const int64_t k = op->src[0]->ne[0];
         const int64_t n = ggml_nrows(op->src[1]);
-        if (n == 1 && one_enabled()) {  // each thread's own copy of the token in fp16
-            size = n_threads * GGML_PAD(k * sizeof(uint16_t), 64) + 64;
-            return true;
-        }
         // few tokens: 8 k fp16 a token (repeated); else a tile row of k fp16 a token, in groups of 8
         const int64_t t = n <= bf16_ime_vec_tokens ? n : (n + 7) / 8 * 8;
         const int64_t h = n <= bf16_ime_vec_tokens ? 8 * k * n : k * t;
@@ -1580,93 +1576,6 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
         sc           = std::ldexp(1.0f, sh);
         f            = std::ldexp(1.0f, -sh);
         return xr;
-    }
-
-    // GGML_SPACEMIT_BF16_ONE=0 sends one token to forward_vec too; read each call, for tests
-    static bool one_enabled() {
-        const char * e = getenv("GGML_SPACEMIT_BF16_ONE");
-        return e == nullptr || atoi(e) != 0;
-    }
-
-    // One token. In a panel, row r's values of chunk c (8 values, 16 B) sit at c * 128 + r * 16 B:
-    // 64-bit loads 128 B apart take 4 of them from every chunk, and loads 16 B apart from the
-    // compact fp16 token take the matching 4, so a row's products are elementwise. The 8 rows
-    // are summed side by side, a span of chunks at a time, so a panel is read once, at its
-    // weights' size, with no repeated copy of the token (forward_vec's 8 k fp16 a token, as
-    // large as a panel) and no barrier: each thread converts the token itself.
-    static void forward_one(ggml_compute_params * params, ggml_tensor * op) {
-        const ggml_tensor * w   = op->src[0];
-        const ggml_tensor * x   = op->src[1];
-        const int           ith = params->ith;
-        const int           nth = params->nth;
-        const int64_t       k   = w->ne[0];
-        const int64_t       m   = w->ne[1];
-        const int64_t       mp  = bf16_ime_rows_pad(w);
-        const int64_t       np  = mp / 8;
-        const int64_t       k8  = k / 8;
-
-        auto *        a = reinterpret_cast<_Float16 *>(GGML_PAD(reinterpret_cast<uintptr_t>(params->wdata), 64) +
-                                                       ith * GGML_PAD(k * sizeof(uint16_t), 64));
-        float         sc, f;
-        const float * xr = token_row(x, 0, sc, f);
-        for (int64_t l = 0; l < k;) {
-            const size_t vl = __riscv_vsetvl_e32m8(k - l);
-            __riscv_vse16_v_f16m4(
-                a + l,
-                __riscv_vfncvt_f_f_w_f16m4(__riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(xr + l, vl), sc, vl), vl), vl);
-            l += vl;
-        }
-
-        const auto * wt  = static_cast<const _Float16 *>(w->data);
-        const auto * fw  = reinterpret_cast<const float *>(static_cast<const uint16_t *>(w->data) + mp * k);
-        float *      d   = static_cast<float *>(op->data);
-        const size_t vlm = __riscv_vsetvlmax_e32m2();
-        const auto   f16 = [](vuint64m1_t v) {
-            return __riscv_vreinterpret_v_u16m1_f16m1(__riscv_vreinterpret_v_u64m1_u16m1(v));
-        };
-        const int64_t p0 = np * ith / nth, p1 = np * (ith + 1) / nth;
-        for (int64_t p = p0; p < p1; p++) {
-            const _Float16 * b = wt + p * 8 * k;
-            vfloat32m2_t s0 = __riscv_vfmv_v_f_f32m2(0.0f, vlm), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0,
-                         s7 = s0;
-            for (int64_t c = 0; c < k8;) {
-                const size_t       vl = __riscv_vsetvl_e64m1(k8 - c);
-                const size_t       vh = 4 * vl;  // fp16 lanes
-                const _Float16 *   ac = a + c * 8;
-                const vfloat16m1_t lo = f16(__riscv_vlse64_v_u64m1(reinterpret_cast<const uint64_t *>(ac), 16, vl));
-                const vfloat16m1_t hi = f16(__riscv_vlse64_v_u64m1(reinterpret_cast<const uint64_t *>(ac + 4), 16, vl));
-                const _Float16 *   bc = b + c * 64;
-#define BF16_ONE_ROW(r, sr)                                                                                  \
-    sr = __riscv_vfwmacc_vv_f32m2_tu(                                                                        \
-        sr, f16(__riscv_vlse64_v_u64m1(reinterpret_cast<const uint64_t *>(bc + (r) * 8), 128, vl)), lo, vh); \
-    sr = __riscv_vfwmacc_vv_f32m2_tu(                                                                        \
-        sr, f16(__riscv_vlse64_v_u64m1(reinterpret_cast<const uint64_t *>(bc + (r) * 8 + 4), 128, vl)), hi, vh);
-                BF16_ONE_ROW(0, s0)
-                BF16_ONE_ROW(1, s1)
-                BF16_ONE_ROW(2, s2)
-                BF16_ONE_ROW(3, s3)
-                BF16_ONE_ROW(4, s4)
-                BF16_ONE_ROW(5, s5)
-                BF16_ONE_ROW(6, s6)
-                BF16_ONE_ROW(7, s7)
-#undef BF16_ONE_ROW
-                c += vl;
-            }
-            const vfloat32m1_t z  = __riscv_vfmv_v_f_f32m1(0.0f, 1);
-            const int64_t      r0 = p * 8;
-            float              sum[8];
-            sum[0] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s0, z, vlm));
-            sum[1] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s1, z, vlm));
-            sum[2] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s2, z, vlm));
-            sum[3] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s3, z, vlm));
-            sum[4] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s4, z, vlm));
-            sum[5] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s5, z, vlm));
-            sum[6] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s6, z, vlm));
-            sum[7] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m2_f32m1(s7, z, vlm));
-            for (int64_t r = 0; r < 8 && r0 + r < m; r++) {
-                d[r0 + r] = sum[r] * fw[r0 + r] * f;
-            }
-        }
     }
 
     // Few tokens: each token's fp16 activations repeated to the panels' layout (8 copies of each
@@ -1745,10 +1654,6 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
     bool compute_forward(ggml_compute_params * params, ggml_tensor * op) override {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
-        }
-        if (ggml_nrows(op->src[1]) == 1 && one_enabled()) {
-            forward_one(params, op);
-            return true;
         }
         if (ggml_nrows(op->src[1]) <= bf16_ime_vec_tokens) {
             forward_vec(params, op);
