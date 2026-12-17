@@ -10413,18 +10413,11 @@ static void ggml_compute_forward_ssm_conv_t(
                     for (int t = 0; t < tn; ++t) {
                         float * x =
                             (float *) ((char *) dst->data + c0 * dst->nb[0] + (t0 + t) * dst->nb[1] + i3 * dst->nb[2]);
-#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
-                        // a column of the tile: one token's outputs for the tile's channels
-                        for (int ci = 0, vl; ci < cn; ci += vl) {
-                            vl = __riscv_vsetvl_e32m4(cn - ci);
-                            __riscv_vse32_v_f32m4(x + ci, __riscv_vlse32_v_f32m4(&tile[ci][t], TB * sizeof(float), vl),
-                                                  vl);
-                        }
-#else
+                        // scalar: strided vector loads are slow on the A100s (with vlse32 here the op took
+                        // 26.9 ms against 11.1)
                         for (int ci = 0; ci < cn; ++ci) {
                             x[ci] = tile[ci][t];
                         }
-#endif
                     }
                 }
             }
