@@ -1339,6 +1339,80 @@ static void ggml_compute_forward_mul_mat_scale(
 }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+// One token through bf16 or f32 weights: each thread takes a run of weight rows, four at a time,
+// so that four loads are in flight, and ends each row in one reduction. bf16 widens to f32 by a
+// shift; the activation stays f32. GGML_RV_GEMV=1 turns it on, read each call for tests.
+static bool ggml_rv_gemv_enabled(void) {
+    const char * e = getenv("GGML_RV_GEMV");
+    return e != NULL && atoi(e) != 0;
+}
+
+static bool ggml_rv_gemv_fits(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
+    return (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F32) && src1->type == GGML_TYPE_F32 &&
+           src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1) &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src0->nb[0] == ggml_type_size(src0->type);
+}
+
+static inline vfloat32m4_t ggml_rv_gemv_load(const char * row, enum ggml_type type, int64_t l, size_t vl) {
+    if (type == GGML_TYPE_BF16) {
+        const vuint16m2_t h = __riscv_vle16_v_u16m2((const uint16_t *) row + l, vl);
+        return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(h, vl), 16, vl));
+    }
+    return __riscv_vle32_v_f32m4((const float *) row + l, vl);
+}
+
+static void ggml_compute_forward_mul_mat_rv_gemv(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const enum ggml_type       type = src0->type;
+    const int64_t              k    = src0->ne[0];
+    const int64_t              m    = src0->ne[1];
+    const size_t               nb01 = src0->nb[1];
+    const float *              x    = (const float *) src1->data;
+    float *                    y    = (float *) dst->data;
+
+    // runs of rows a multiple of 4
+    const int64_t dr  = ((m + params->nth - 1)/params->nth + 3) & ~(int64_t) 3;
+    const int64_t ir0 = MIN(m, dr*params->ith);
+    const int64_t ir1 = MIN(m, ir0 + dr);
+
+    const size_t       vlmax = __riscv_vsetvlmax_e32m4();
+    const vfloat32m1_t zero  = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+
+    int64_t i = ir0;
+    for (; i + 4 <= ir1; i += 4) {
+        const char * w0 = (const char *) src0->data + i*nb01;
+        const char * w1 = w0 + nb01;
+        const char * w2 = w1 + nb01;
+        const char * w3 = w2 + nb01;
+        vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+        vfloat32m4_t a1 = a0, a2 = a0, a3 = a0;
+        for (int64_t l = 0; l < k;) {
+            const size_t       vl = __riscv_vsetvl_e32m4(k - l);
+            const vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + l, vl);
+            a0 = __riscv_vfmacc_vv_f32m4_tu(a0, ggml_rv_gemv_load(w0, type, l, vl), xv, vl);
+            a1 = __riscv_vfmacc_vv_f32m4_tu(a1, ggml_rv_gemv_load(w1, type, l, vl), xv, vl);
+            a2 = __riscv_vfmacc_vv_f32m4_tu(a2, ggml_rv_gemv_load(w2, type, l, vl), xv, vl);
+            a3 = __riscv_vfmacc_vv_f32m4_tu(a3, ggml_rv_gemv_load(w3, type, l, vl), xv, vl);
+            l += vl;
+        }
+        y[i + 0] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a0, zero, vlmax));
+        y[i + 1] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a1, zero, vlmax));
+        y[i + 2] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a2, zero, vlmax));
+        y[i + 3] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a3, zero, vlmax));
+    }
+    for (; i < ir1; i++) {
+        const char * w0 = (const char *) src0->data + i*nb01;
+        vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+        for (int64_t l = 0; l < k;) {
+            const size_t vl = __riscv_vsetvl_e32m4(k - l);
+            a0 = __riscv_vfmacc_vv_f32m4_tu(a0, ggml_rv_gemv_load(w0, type, l, vl), __riscv_vle32_v_f32m4(x + l, vl), vl);
+            l += vl;
+        }
+        y[i] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(a0, zero, vlmax));
+    }
+}
+
 // bf16 weights times a batch of f32 activations, for a short k, without reductions.
 // GGML_RV_BF16_KMAJOR=0 turns it off.
 static bool ggml_rv_bf16_kmajor_enabled(void) {
@@ -1449,6 +1523,11 @@ void ggml_compute_forward_mul_mat(
     }
 
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+    if (!params->use_ref && ggml_rv_gemv_fits(src0, src1) && ggml_rv_gemv_enabled()) {
+        ggml_compute_forward_mul_mat_rv_gemv(params, dst);
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
     if (!params->use_ref && ggml_rv_bf16_kmajor_fits(src0, src1) && ggml_rv_bf16_kmajor_enabled()) {
         ggml_compute_forward_mul_mat_bf16_kmajor(params, dst);
         ggml_compute_forward_mul_mat_scale(params, dst);
