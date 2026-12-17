@@ -2138,12 +2138,56 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+// GGML_OP_SHAPES=<op>[,<op>...] (e.g. SSM_CONV,CONCAT): thread 0 prints the first 6 nodes of each
+// named op, with the type, sizes, strides and view offset of the node and its sources, so that a
+// benchmark can be given the graph's own tensors.
+static void ggml_op_shapes_print(const struct ggml_compute_params * params, const struct ggml_tensor * t) {
+    static int          init = 0;
+    static const char * list;
+    static int          printed[GGML_OP_COUNT];
+    if (params->ith != 0) {
+        return;
+    }
+    if (!init) {
+        list = getenv("GGML_OP_SHAPES");
+        init = 1;
+    }
+    if (list == NULL || printed[t->op] >= 6) {
+        return;
+    }
+    const char * name = ggml_op_name(t->op);
+    const size_t len  = strlen(name);
+    bool         hit  = false;
+    for (const char * p = strstr(list, name); p != NULL; p = strstr(p + 1, name)) {
+        if ((p == list || p[-1] == ',') && (p[len] == ',' || p[len] == '\0')) {
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        return;
+    }
+    printed[t->op]++;
+    for (int i = -1; i < GGML_MAX_SRC; i++) {
+        const struct ggml_tensor * u = i < 0 ? t : t->src[i];
+        if (u == NULL) {
+            continue;
+        }
+        fprintf(stderr, "op shapes: %s %-6s %-28s %-5s ne %lld %lld %lld %lld nb %zu %zu %zu %zu offs %zu%s\n", name,
+                i < 0 ? "dst" : (i == 0 ? "src0" : (i == 1 ? "src1" : "src2+")), u->name, ggml_type_name(u->type),
+                (long long) u->ne[0], (long long) u->ne[1], (long long) u->ne[2], (long long) u->ne[3], u->nb[0],
+                u->nb[1], u->nb[2], u->nb[3], u->view_offs, u->view_src ? " (view)" : "");
+    }
+}
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
     if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
         return;
     }
+
+    ggml_op_shapes_print(params, tensor);
 
     // extra_buffer op?
     if (ggml_cpu_extra_compute_forward(params, tensor)) {
