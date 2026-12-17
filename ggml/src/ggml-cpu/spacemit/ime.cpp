@@ -587,9 +587,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         const char * panels_env = getenv("GGML_SPACEMIT_PANELS");  // read each call, so a test can switch it
         const bool   panels     = panels_env != nullptr && atoi(panels_env) != 0;
         const bool panel_fits = tcm_buffer != nullptr && per_nb_cols_wsize <= tcm_buffer_size;
+        // GGML_SPACEMIT_GEMV_DIRECT=1: one token reads each thread's columns straight from the
+        // weights, without copying 32-column panels into the TCM first (read each call, for tests)
+        const char * direct_env = getenv("GGML_SPACEMIT_GEMV_DIRECT");
+        const bool   direct     = gemm_m == 1 && direct_env != nullptr && atoi(direct_env) != 0;
 
         if (gemm_n_stride == gemm_n && tcm_buffer != nullptr && per_mb_rows_wsize <= tcm_buffer_size &&
-            !(panels && panel_fits)) {
+            !(panels && panel_fits) && !direct) {
             for (int64_t m_start = ith * row_align; m_start < gemm_m; m_start += row_align * nth) {
                 uint8_t * b_col    = reinterpret_cast<uint8_t *>(w_data);
                 uint8_t * b_col_zp = block_type_has_zp<BLOC_TYPE>() ? b_col : nullptr;
@@ -619,7 +623,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                     }
                 }
             }
-        } else if (panel_fits) {
+        } else if (panel_fits && !direct) {
             uint8_t * a_row = quant_a_buffer;
             uint8_t * b_col = reinterpret_cast<uint8_t *>(tcm_buffer);
             if ((gemm_workspace_size + per_nb_cols_wsize) <= tcm_buffer_size) {
