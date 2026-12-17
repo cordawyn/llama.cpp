@@ -10423,18 +10423,18 @@ static void ggml_compute_forward_ssm_conv_f32(
             const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
             float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
-            // Tap by tap across the channels, so that a vectoriser steps along the channels: a
-            // dot product per channel became a vector reduction each (on the BPI-SM10, one token
-            // of 8192 channels: 0.091 ms against 0.050 unvectorised). The same sum, in the same
-            // order, as the tiled path.
-            // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+            // TODO: transpose the output for smaller strides for big batches?
+            // d_inner
             for (int i1 = 0; i1 < ir; ++i1) {
-                x[i1] = 0.0f;
-            }
-            for (int i0 = 0; i0 < nc; ++i0) {
-                for (int i1 = 0; i1 < ir; ++i1) {
-                    x[i1] += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                // rowwise dot product
+                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+                float sumf = 0.0f;
+
+                // d_conv
+                for (int i0 = 0; i0 < nc; ++i0) {
+                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
                 }
+                x[i1] = sumf;
             }
         }
     }
