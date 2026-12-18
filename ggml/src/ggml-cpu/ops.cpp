@@ -10542,6 +10542,117 @@ void ggml_compute_forward_ssm_conv(
     }
 }
 
+// SSM_CONV with the CONCAT of its input folded in (ggml_cpu_graph_optimize finds the pair): the
+// window is read from the conv state {d_conv - 1, d_inner, n_s} and the batch, a transposed view
+// {n_t, d_inner, n_s} whose channels are contiguous, so a token's channels are one load, and the
+// CONCAT is never written. Its last d_conv - 1 columns, the next state, go to state_out
+// {d_conv - 1, d_inner, n_s} (contiguous; it may be the state itself, read before it is written).
+// The sum is the tiled path's, in the same order.
+void ggml_compute_forward_ssm_conv_concat(const ggml_compute_params * params, ggml_tensor * dst, float * state_out) {
+    const ggml_tensor * cat = dst->src[0];
+    const ggml_tensor * st  = cat->src[0];  // {d_conv - 1, d_inner, n_s}
+    const ggml_tensor * xt  = cat->src[1];  // {n_t, d_inner, n_s}, channels contiguous
+    const ggml_tensor * w   = dst->src[1];  // {d_conv, d_inner}
+
+    constexpr int nc = 4;
+    GGML_ASSERT(w->ne[0] == nc && st->ne[0] == nc - 1);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && st->type == GGML_TYPE_F32 && xt->type == GGML_TYPE_F32 &&
+                w->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->nb[0] == sizeof(float) && st->nb[0] == sizeof(float) && xt->nb[1] == sizeof(float) &&
+                w->nb[0] == sizeof(float));
+
+    const int64_t nr  = dst->ne[0];
+    const int64_t n_t = dst->ne[1];
+    const int64_t n_s = dst->ne[2];
+    GGML_ASSERT(st->ne[1] == nr && xt->ne[1] == nr && xt->ne[0] == n_t && st->ne[2] == n_s && xt->ne[2] == n_s);
+
+    const int64_t dr  = (nr + params->nth - 1) / params->nth;
+    const int64_t ir0 = dr * params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t i3 = 0; i3 < n_s; ++i3) {
+        const char * sp = (const char *) st->data + i3 * st->nb[2];
+        const char * xp = (const char *) xt->data + i3 * xt->nb[2];
+        char *       yp = (char *) dst->data + i3 * dst->nb[2];
+        float *      op = state_out ? state_out + i3 * (nc - 1) * nr : nullptr;
+#if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
+        // m2: four weights, the window and the sum take 18 registers (m4 would spill)
+        for (int64_t c = ir0, vl; c < ir1; c += vl) {
+            vl                    = __riscv_vsetvl_e32m2(ir1 - c);
+            const float *      wc = (const float *) ((const char *) w->data + c * w->nb[1]);
+            const float *      sc = (const float *) (sp + c * st->nb[1]);
+            const vfloat32m2_t w0 = __riscv_vlse32_v_f32m2(wc + 0, w->nb[1], vl);
+            const vfloat32m2_t w1 = __riscv_vlse32_v_f32m2(wc + 1, w->nb[1], vl);
+            const vfloat32m2_t w2 = __riscv_vlse32_v_f32m2(wc + 2, w->nb[1], vl);
+            const vfloat32m2_t w3 = __riscv_vlse32_v_f32m2(wc + 3, w->nb[1], vl);
+            vfloat32m2_t       x0 = __riscv_vlse32_v_f32m2(sc + 0, st->nb[1], vl);
+            vfloat32m2_t       x1 = __riscv_vlse32_v_f32m2(sc + 1, st->nb[1], vl);
+            vfloat32m2_t       x2 = __riscv_vlse32_v_f32m2(sc + 2, st->nb[1], vl);
+            for (int64_t t = 0; t < n_t; ++t) {
+                const vfloat32m2_t x3 = __riscv_vle32_v_f32m2((const float *) (xp + t * xt->nb[0]) + c, vl);
+                vfloat32m2_t       a  = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+                a                     = __riscv_vfmacc_vv_f32m2(a, w0, x0, vl);
+                a                     = __riscv_vfmacc_vv_f32m2(a, w1, x1, vl);
+                a                     = __riscv_vfmacc_vv_f32m2(a, w2, x2, vl);
+                a                     = __riscv_vfmacc_vv_f32m2(a, w3, x3, vl);
+                __riscv_vse32_v_f32m2((float *) (yp + t * dst->nb[1]) + c, a, vl);
+                x0 = x1;
+                x1 = x2;
+                x2 = x3;
+            }
+            if (op) {
+                float * o = op + (nc - 1) * c;
+                __riscv_vsse32_v_f32m2(o + 0, (nc - 1) * sizeof(float), x0, vl);
+                __riscv_vsse32_v_f32m2(o + 1, (nc - 1) * sizeof(float), x1, vl);
+                __riscv_vsse32_v_f32m2(o + 2, (nc - 1) * sizeof(float), x2, vl);
+            }
+        }
+#else
+        // blocks of channels, so each token's are one stretch of its row
+        constexpr int64_t CB = 64;
+        for (int64_t c0 = ir0; c0 < ir1; c0 += CB) {
+            const int64_t cn = MIN(CB, ir1 - c0);
+            float         w0[CB], w1[CB], w2[CB], w3[CB], x0[CB], x1[CB], x2[CB];
+            for (int64_t i = 0; i < cn; ++i) {
+                const float * wc = (const float *) ((const char *) w->data + (c0 + i) * w->nb[1]);
+                const float * sc = (const float *) (sp + (c0 + i) * st->nb[1]);
+                w0[i]            = wc[0];
+                w1[i]            = wc[1];
+                w2[i]            = wc[2];
+                w3[i]            = wc[3];
+                x0[i]            = sc[0];
+                x1[i]            = sc[1];
+                x2[i]            = sc[2];
+            }
+            for (int64_t t = 0; t < n_t; ++t) {
+                const float * xr = (const float *) (xp + t * xt->nb[0]) + c0;
+                float *       yr = (float *) (yp + t * dst->nb[1]) + c0;
+                for (int64_t i = 0; i < cn; ++i) {
+                    const float x3 = xr[i];
+                    float       a  = 0.0f;
+                    a              = fmaf(w0[i], x0[i], a);
+                    a              = fmaf(w1[i], x1[i], a);
+                    a              = fmaf(w2[i], x2[i], a);
+                    a              = fmaf(w3[i], x3, a);
+                    yr[i]          = a;
+                    x0[i]          = x1[i];
+                    x1[i]          = x2[i];
+                    x2[i]          = x3;
+                }
+            }
+            if (op) {
+                for (int64_t i = 0; i < cn; ++i) {
+                    float * o = op + (nc - 1) * (c0 + i);
+                    o[0]      = x0[i];
+                    o[1]      = x1[i];
+                    o[2]      = x2[i];
+                }
+            }
+        }
+#endif
+    }
+}
+
 // ggml_compute_forward_ssm_scan
 
 static void ggml_compute_forward_ssm_scan_f32(

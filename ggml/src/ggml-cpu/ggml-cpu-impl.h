@@ -546,6 +546,11 @@ int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 // the internal ops of the CPU backend (see ggml_custom_4d)
 bool ggml_cpu_internal_op_supported(const char * id);
 
+// marks the node patterns ggml_graph_compute folds into fewer ops, and asks params to keep their
+// inputs allocated; NULL params clears the marks
+struct ggml_backend_graph_optimize_params;
+void ggml_cpu_graph_optimize(struct ggml_cgraph * g, struct ggml_backend_graph_optimize_params * params);
+
 #ifdef __cplusplus
 }
 #endif
