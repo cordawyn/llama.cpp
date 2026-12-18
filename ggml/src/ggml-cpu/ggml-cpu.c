@@ -3560,6 +3560,159 @@ static int ggml_cpu_try_fuse_gdn_cache(
     return j - node_n;
 }
 
+// SSM_CONV whose input is a CONCAT of the conv state and a transposed batch, the CONCAT read
+// otherwise only by the CPY that stores its last columns, the next state, into the recurrent
+// cache: SSM_CONV reads both inputs itself and writes the state into the cache, and the CONCAT
+// and the CPY are skipped. On the BPI-SM10 the pair took 28 ms a layer in prefill, mostly the
+// CONCAT's reads of the transposed batch and SSM_CONV's of what it wrote.
+// ggml_cpu_graph_optimize marks the three nodes in their last op param and keeps the inputs
+// allocated until the SSM_CONV, so graphs computed without the scheduler are never folded.
+#define GGML_CPU_FOLD_PARAM ((int) (GGML_MAX_OP_PARAMS / sizeof(int32_t)) - 1)
+
+enum { GGML_CPU_FOLD_NONE = 0, GGML_CPU_FOLD_SKIP = 1, GGML_CPU_FOLD_SSM_CONV = 2 };
+
+static int ggml_cpu_fold_mark(const struct ggml_tensor * t) {
+    switch (t->op) {
+        case GGML_OP_CONCAT:
+        case GGML_OP_CPY:
+        case GGML_OP_SSM_CONV:
+            return ggml_get_op_params_i32(t, GGML_CPU_FOLD_PARAM);
+        default:
+            return GGML_CPU_FOLD_NONE;
+    }
+}
+
+static const struct ggml_tensor * ggml_cpu_storage(const struct ggml_tensor * t) {
+    return t->view_src ? t->view_src : t;
+}
+
+// whether a and b share bytes (of the same storage)
+static bool ggml_cpu_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (ggml_cpu_storage(a) != ggml_cpu_storage(b)) {
+        return false;
+    }
+    const size_t a0 = a->view_src ? a->view_offs : 0, b0 = b->view_src ? b->view_offs : 0;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// the CONCAT at ci, its SSM_CONV and its store, all in g; on success *si and *pi are the indices
+// of the SSM_CONV and the CPY
+static bool ggml_cpu_ssm_conv_fold_match(const struct ggml_cgraph * g, int ci, int * si, int * pi) {
+    const struct ggml_tensor * c  = g->nodes[ci];
+    const struct ggml_tensor * st = c->src[0];
+    const struct ggml_tensor * xt = c->src[1];
+    if (c->op != GGML_OP_CONCAT || ggml_get_op_params_i32(c, 0) != 0 || c->type != GGML_TYPE_F32 ||
+        (c->flags & GGML_TENSOR_FLAG_OUTPUT) || st->type != GGML_TYPE_F32 || xt->type != GGML_TYPE_F32 ||
+        st->ne[0] != 3 || st->nb[0] != sizeof(float) || xt->nb[1] != sizeof(float) || st->ne[3] != 1 ||
+        xt->ne[3] != 1 || ggml_node_get_use_count(g, ci) != 2) {
+        return false;
+    }
+    const int64_t nr = c->ne[1], n_t = xt->ne[0], n_s = c->ne[2];
+
+    int s = -1, v = -1, p = -1;
+    for (int i = ci + 1; i < g->n_nodes; i++) {
+        const struct ggml_tensor * t = g->nodes[i];
+        if (t->op == GGML_OP_SSM_CONV && t->src[0] == c) {
+            s = i;
+            break;
+        }
+        if (t->op == GGML_OP_VIEW && t->src[0] == c) {
+            if (v >= 0) {
+                return false;
+            }
+            v = i;
+        } else if (v >= 0 && p < 0 && t->op == GGML_OP_CPY && t->src[0] == g->nodes[v]) {
+            p = i;
+        }
+    }
+    if (s < 0 || v < 0 || p < 0) {
+        return false;
+    }
+
+    const struct ggml_tensor * y    = g->nodes[s];
+    const struct ggml_tensor * w    = y->src[1];
+    const struct ggml_tensor * last = g->nodes[v];
+    const struct ggml_tensor * cpy  = g->nodes[p];
+    const struct ggml_tensor * to   = cpy->src[1];
+    if (y->type != GGML_TYPE_F32 || y->nb[0] != sizeof(float) || y->ne[0] != nr || y->ne[1] != n_t ||
+        w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) || w->ne[0] != 4) {
+        return false;
+    }
+    // the view is the last three columns, read by the CPY alone
+    if (ggml_node_get_use_count(g, v) != 1 || last->view_offs != (size_t) n_t * sizeof(float) || last->ne[0] != 3 ||
+        last->ne[1] != nr || last->ne[2] != n_s || last->nb[1] != c->nb[1] || last->nb[2] != c->nb[2]) {
+        return false;
+    }
+    // the store, written now at the SSM_CONV: a contiguous f32 target nothing reads, and that the
+    // state either is exactly or does not touch
+    if ((cpy->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(g, p) != 0 || to->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(to) || ggml_nelements(to) != 3 * nr * n_s || ggml_cpu_overlap(xt, to)) {
+        return false;
+    }
+    if (ggml_cpu_overlap(st, to) &&
+        (!ggml_is_contiguous(st) || st->view_offs != to->view_offs || ggml_nbytes(st) != ggml_nbytes(to))) {
+        return false;
+    }
+    // the inputs are read, and the store written, later than before: nothing in between may write
+    // the inputs, or touch the store's storage
+    for (int i = ci + 1; i < s; i++) {
+        const struct ggml_tensor * t = g->nodes[i];
+        if (i == p || ggml_op_is_empty(t->op)) {
+            continue;
+        }
+        const struct ggml_tensor * root = ggml_cpu_storage(t);
+        if (root == ggml_cpu_storage(st) || root == ggml_cpu_storage(xt) || root == ggml_cpu_storage(to)) {
+            return false;
+        }
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            if (t->src[k] && ggml_cpu_storage(t->src[k]) == ggml_cpu_storage(to)) {
+                return false;
+            }
+        }
+    }
+    *si = s;
+    *pi = p;
+    return true;
+}
+
+void ggml_cpu_graph_optimize(struct ggml_cgraph * g, struct ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < g->n_nodes; i++) {
+        if (ggml_cpu_fold_mark(g->nodes[i]) != GGML_CPU_FOLD_NONE) {
+            ggml_set_op_params_i32(g->nodes[i], GGML_CPU_FOLD_PARAM, GGML_CPU_FOLD_NONE);
+        }
+    }
+    if (ggml_cpu_disable_fusion || params == NULL || params->add_alloc_dep == NULL) {
+        return;
+    }
+    for (int ci = 0; ci < g->n_nodes; ci++) {
+        int si, pi;
+        if (g->nodes[ci]->op != GGML_OP_CONCAT || !ggml_cpu_ssm_conv_fold_match(g, ci, &si, &pi)) {
+            continue;
+        }
+        struct ggml_tensor * c = g->nodes[ci];
+        params->add_alloc_dep(params->user_data, c->src[0], g->nodes[si]);
+        params->add_alloc_dep(params->user_data, c->src[1], g->nodes[si]);
+        ggml_set_op_params_i32(c, GGML_CPU_FOLD_PARAM, GGML_CPU_FOLD_SKIP);
+        ggml_set_op_params_i32(g->nodes[pi], GGML_CPU_FOLD_PARAM, GGML_CPU_FOLD_SKIP);
+        ggml_set_op_params_i32(g->nodes[si], GGML_CPU_FOLD_PARAM, GGML_CPU_FOLD_SSM_CONV);
+    }
+}
+
+// the marked SSM_CONV at node_n: its store is the marked CPY of its CONCAT's last columns
+static void ggml_cpu_compute_ssm_conv_folded(const struct ggml_cgraph *         cgraph,
+                                             const int                          node_n,
+                                             const struct ggml_compute_params * params) {
+    struct ggml_tensor * y = cgraph->nodes[node_n];
+    for (int i = node_n - 1; i >= 0; i--) {
+        const struct ggml_tensor * t = cgraph->nodes[i];
+        if (t->op == GGML_OP_CPY && ggml_cpu_fold_mark(t) == GGML_CPU_FOLD_SKIP && t->src[0]->view_src == y->src[0]) {
+            ggml_compute_forward_ssm_conv_concat(params, y, (float *) t->src[1]->data);
+            return;
+        }
+    }
+    GGML_ABORT("folded SSM_CONV without its store");
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3903,10 +4056,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        const int fold = ggml_cpu_fold_mark(node);
+        if (fold == GGML_CPU_FOLD_SKIP) {
+            // folded into a later SSM_CONV
+            continue;
+        }
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-        if (n_fused > 0) {
+        const int n_fused = fold == GGML_CPU_FOLD_SSM_CONV ? 0 : ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+        if (fold == GGML_CPU_FOLD_SSM_CONV) {
+            ggml_cpu_compute_ssm_conv_folded(cgraph, node_n, &params);
+        } else if (n_fused > 0) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);

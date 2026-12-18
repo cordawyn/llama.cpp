@@ -4,6 +4,7 @@
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
+#include "ggml-cpu-impl.h"
 #include "amx/amx.h"
 
 #include <cctype>
@@ -190,6 +191,14 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     return ggml_graph_compute(cgraph, &cplan);
 }
 
+static void ggml_backend_cpu_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph,
+                                            struct ggml_backend_graph_optimize_params * params) {
+    struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    // the reference path computes every node as it is
+    ggml_cpu_graph_optimize(cgraph, cpu_ctx->use_ref ? NULL : params);
+}
+
 static const struct ggml_backend_i ggml_backend_cpu_i = {
     /* .get_name                = */ ggml_backend_cpu_get_name,
     /* .free                    = */ ggml_backend_cpu_free,
@@ -206,7 +215,7 @@ static const struct ggml_backend_i ggml_backend_cpu_i = {
     /* .graph_compute           = */ ggml_backend_cpu_graph_compute,
     /* .event_record            = */ NULL,
     /* .event_wait              = */ NULL,
-    /* .graph_optimize          = */ NULL,
+    /* .graph_optimize          = */ ggml_backend_cpu_graph_optimize,
 };
 
 static ggml_guid_t ggml_backend_cpu_guid(void) {
