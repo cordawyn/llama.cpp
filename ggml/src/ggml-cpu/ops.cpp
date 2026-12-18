@@ -9180,24 +9180,27 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 }
 
 // GGML_FA_TILE_STATS=1: the tiled path counts, per KV length in steps of 2048, the tiles it
-// skips (masked whole) and, in the tiles it computes, the cells the mask leaves live. The totals
-// print at exit, to stderr.
+// skips (masked whole) and, in the tiles it computes, the cells the mask leaves live and the
+// columns (KV cells) live for any of the tile's queries, which a kernel gathering a query
+// block's selected cells would compute. The totals print at exit, to stderr.
 struct ggml_fa_tile_stats {
     static constexpr int  NB = 16;
-    std::atomic<uint64_t> tiles[NB], skipped[NB], cells[NB], live[NB];
+    std::atomic<uint64_t> tiles[NB], skipped[NB], cells[NB], live[NB], cols[NB], live_cols[NB];
 
     static void print() {
         ggml_fa_tile_stats & s = get();
         for (int b = 0; b < NB; ++b) {
-            const uint64_t t = s.tiles[b], k = s.skipped[b], c = s.cells[b], l = s.live[b];
+            const uint64_t t = s.tiles[b], k = s.skipped[b], c = s.cells[b], l = s.live[b], n = s.cols[b],
+                           lc = s.live_cols[b];
             if (t == 0) {
                 continue;
             }
             fprintf(stderr,
                     "fa tile stats: n_kv %5d-%5d: tiles %llu, skipped %llu (%.1f %%), live cells %llu of %llu "
-                    "in the rest (%.1f %%)\n",
+                    "in the rest (%.1f %%), columns live for any query %llu of %llu (%.1f %%)\n",
                     b * 2048, b == NB - 1 ? 99999 : (b + 1) * 2048 - 1, (unsigned long long) t, (unsigned long long) k,
-                    100.0 * k / t, (unsigned long long) l, (unsigned long long) c, c ? 100.0 * l / c : 0.0);
+                    100.0 * k / t, (unsigned long long) l, (unsigned long long) c, c ? 100.0 * l / c : 0.0,
+                    (unsigned long long) lc, (unsigned long long) n, n ? 100.0 * lc / n : 0.0);
         }
     }
 
@@ -9218,7 +9221,7 @@ struct ggml_fa_tile_stats {
         return v;
     }
 
-    static void add(int64_t n_kv, bool skip, uint64_t cells, uint64_t live) {
+    static void add(int64_t n_kv, bool skip, uint64_t cells, uint64_t live, uint64_t cols, uint64_t live_cols) {
         ggml_fa_tile_stats & s = get();
         const int            b = (int) std::min<int64_t>(n_kv / 2048, NB - 1);
         s.tiles[b].fetch_add(1, std::memory_order_relaxed);
@@ -9227,6 +9230,8 @@ struct ggml_fa_tile_stats {
         } else {
             s.cells[b].fetch_add(cells, std::memory_order_relaxed);
             s.live[b].fetch_add(live, std::memory_order_relaxed);
+            s.cols[b].fetch_add(cols, std::memory_order_relaxed);
+            s.live_cols[b].fetch_add(live_cols, std::memory_order_relaxed);
         }
     }
 };
@@ -9422,7 +9427,17 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
 
                 if (ggml_fa_tile_stats::on()) {
-                    ggml_fa_tile_stats::add(n_kv_cols, can_skip, (uint64_t) tile_rows * kv_tile, live_cells);
+                    uint64_t live_cols = 0;
+                    for (int tk = 0; tk < kv_tile; tk++) {
+                        for (int tq = 0; tq < tile_rows; tq++) {
+                            if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
+                                live_cols++;
+                                break;
+                            }
+                        }
+                    }
+                    ggml_fa_tile_stats::add(n_kv_cols, can_skip, (uint64_t) tile_rows * kv_tile, live_cells, kv_tile,
+                                            live_cols);
                 }
                 if (can_skip) {
                     continue;
