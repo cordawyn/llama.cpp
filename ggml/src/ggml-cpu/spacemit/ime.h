@@ -8,6 +8,9 @@ extern "C" {
 
 GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_riscv64_spacemit_buffer_type(void);
 
+void ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(int thread_n);
+void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int thread_n);
+
 // Returns the number of preferred (AI) cores, e.g. 8 on K3.
 GGML_API int ggml_backend_cpu_riscv64_spacemit_num_prefer_cores(void);
 

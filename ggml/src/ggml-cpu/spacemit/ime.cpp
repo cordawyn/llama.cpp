@@ -86,6 +86,16 @@ struct TLSContext {
 
 thread_local TLSContext tls_context;
 
+// The calling thread's TCM block: spert's shared buffer inside one of its tiles, else the block
+// a threadpool thread took (GGML_SPACEMIT_SPERT=0).
+static void * tcm_block(long * size) {
+    if (spacemit_spert_in_tile()) {
+        return spacemit_spert_shared_buffer(size);
+    }
+    *size = (long) tls_context.tcm_buffer_size;
+    return tls_context.tcm_buffer;
+}
+
 // Repacks a 3-D (MoE) weight one expert at a time, on GGML_SPACEMIT_REPACK_THREADS threads
 // (default: all CPUs; 1 keeps the serial repack). Ported from SpaceMIT's fork (#55), which
 // runs it on its own runtime. With ne[1] % 32 == 0 no row group straddles two experts, so
@@ -514,7 +524,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         }
 
         long          tcm_buffer_size = 0;
-        void *        tcm_buffer      = spacemit_spert_shared_buffer(&tcm_buffer_size);
+        void *        tcm_buffer      = ggml::cpu::riscv64_spacemit::tcm_block(&tcm_buffer_size);
 
         auto * quant_a_buffer = reinterpret_cast<uint8_t *>(ws_ptr);
 
@@ -569,7 +579,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
             }
         }
 
-        spacemit_spert_grid_sync();
+        ggml_barrier(params->threadpool);
 
         const int64_t gemm_m_stride     = gemm_n / gemm_m > 64 ? gemm_m : 16;
         const int64_t gemm_m_blocked    = spacemit_kernels::div_round_up(gemm_m, gemm_m_stride);
@@ -990,7 +1000,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         GGML_ASSERT(barrier_idx < static_cast<int64_t>(spine_init_barrier_count));
         spine_barrier_t * cur_barrier = &global_spine_env_info.init_barrier[barrier_idx];
 
-        spacemit_spert_grid_sync();
+        ggml_barrier(params->threadpool);
 
         const size_t row_stride_b      = b_k_blks * get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
         const size_t expert_b_stride   = ne01 * row_stride_b;
@@ -1000,7 +1010,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         std::array<float *, 2>         dst_workspaces;
 
         long       tcm_buffer_size = 0;
-        auto *     tcm_buffer      = spacemit_spert_shared_buffer(&tcm_buffer_size);
+        auto *     tcm_buffer      = ggml::cpu::riscv64_spacemit::tcm_block(&tcm_buffer_size);
 
         const auto valid_ep_count_t  = valid_ep_count[0];
         const auto valid_act_count_t = valid_act_count[0];
@@ -1460,9 +1470,12 @@ class tensor_traits_common : public tensor_traits_base {
                 }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
-                        spacemit_kernels::rvv::forward_gated_delta_net_f32(
-                            params, op, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
-                            ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
+                        {
+                            long   tcm_size = 0;
+                            void * tcm_buf  = ggml::cpu::riscv64_spacemit::tcm_block(&tcm_size);
+                            spacemit_kernels::rvv::forward_gated_delta_net_f32(params, op, tcm_buf,
+                                                                               (size_t) tcm_size);
+                        }
                         return true;
                     default:
                         return false;
@@ -1525,7 +1538,7 @@ class tensor_traits_common : public tensor_traits_base {
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         long   tcm_size = 0;
-        void * tcm_buf  = spacemit_spert_shared_buffer(&tcm_size);
+        void * tcm_buf  = ggml::cpu::riscv64_spacemit::tcm_block(&tcm_size);
 
         const int current_chunk = ith;
         if (current_chunk < nchunk) {
@@ -2389,6 +2402,58 @@ static int bind_ai_thread() {
 
     close(fd);
     return 0;
+}
+
+// GGML_SPACEMIT_SPERT=0: the threadpool's threads bind to the AI cores and take their TCM blocks
+void ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(int thread_n) {
+    int cpu_id = sched_getcpu();
+    if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+        !((1 << cpu_id) & ggml::cpu::riscv64_spacemit::global_spine_env_info.cpu_mask)) {
+        GGML_PRINT_DEBUG("bind_ai_thread for thread %d, pid %d\n", thread_n, getpid());
+        bind_ai_thread();
+    }
+
+    if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_tcm &&
+        ggml::cpu::riscv64_spacemit::tls_context.cpu_id == -1) {
+        CPU_ZERO(&(ggml::cpu::riscv64_spacemit::tls_context.cpuset));
+        pthread_t    main_thread     = pthread_self();
+        const auto & perfer_core_ids = ggml::cpu::riscv64_spacemit::global_spine_env_info.perfer_core_ids;
+        if (thread_n < 0 || static_cast<size_t>(thread_n) >= perfer_core_ids.size()) {
+            GGML_ABORT("thread_n %d exceeds perfer_core_ids size %zu\n", thread_n, perfer_core_ids.size());
+        }
+        auto perfer_cpu_id = perfer_core_ids[static_cast<size_t>(thread_n)];
+        CPU_SET(perfer_cpu_id, &(ggml::cpu::riscv64_spacemit::tls_context.cpuset));
+        int s =
+            pthread_setaffinity_np(main_thread, sizeof(cpu_set_t), &(ggml::cpu::riscv64_spacemit::tls_context.cpuset));
+        if (s != 0) {
+            GGML_ABORT("set thread affinity error for thread_n %d, cpu_id %d\n", thread_n, perfer_cpu_id);
+        }
+
+        int ai_cpu_id = perfer_cpu_id - ggml::cpu::riscv64_spacemit::global_spine_env_info.aicpu_id_offset;
+        ggml::cpu::riscv64_spacemit::tls_context.cpu_id = ai_cpu_id;
+        ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer =
+            ggml::cpu::riscv64_spacemit::spine_mem_pool_tcm_mem_get(ai_cpu_id);
+        ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size =
+            ggml::cpu::riscv64_spacemit::global_spine_env_info.tcm_blk_size;
+    }
+
+    if (ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer != nullptr) {
+        void * rt =
+            ggml::cpu::riscv64_spacemit::spine_mem_pool_tcm_mem_wait(ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
+        if (rt == nullptr) {
+            GGML_ABORT("wait tcm buffer failed for cpu_id: %d", ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
+        }
+    }
+}
+
+void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int thread_n) {
+    if (ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer != nullptr) {
+        auto rt = ggml::cpu::riscv64_spacemit::spine_mem_pool_tcm_mem_release(
+            ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
+        if (rt != 0) {
+            GGML_ABORT("release tcm buffer failed for cpu_id: %d", ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
+        }
+    }
 }
 
 int ggml_backend_cpu_riscv64_spacemit_num_prefer_cores(void) {

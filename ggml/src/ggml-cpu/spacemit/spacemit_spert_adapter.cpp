@@ -33,6 +33,10 @@ void spacemit_spert_grid_sync(void) {
     }
 }
 
+int spacemit_spert_in_tile(void) {
+    return t_ctx != 0;
+}
+
 void * spacemit_spert_shared_buffer(long * out_size) {
     if (t_ctx) {
         spert::SharedBufferView v = spert::detail::ctx_shared_buffer();

@@ -596,12 +596,27 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+// SpaceMIT's spert runs each graph on its own workers, the AI cores; GGML_SPACEMIT_SPERT=0 runs
+// it on ggml's threadpool instead. Read once, before the first threadpool.
+static bool ggml_cpu_spert_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("GGML_SPACEMIT_SPERT");
+        on = e == NULL || atoi(e) != 0;
+    }
+    return on;
+}
+#endif
+
 void ggml_barrier(struct ggml_threadpool * tp) {
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     // Spert path: redirect to ctx->sync() via thread-local context
-    spacemit_spert_grid_sync();
-    return;
-#else
+    if (spacemit_spert_in_tile()) {
+        spacemit_spert_grid_sync();
+        return;
+    }
+#endif
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
@@ -636,7 +651,6 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     #else
     atomic_thread_fence(memory_order_seq_cst);
     #endif
-#endif
 #endif
 }
 
@@ -3202,18 +3216,18 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_cond_broadcast(&threadpool->cond);
     ggml_mutex_unlock(&threadpool->mutex);
 
-#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     // Spert whole-graph path never creates worker pthreads (see ggml_threadpool_new_impl),
     // so there is nothing to join here. workers[j].thrd are all zero-initialized; joining
     // them would segfault in pthread_join.
-    UNUSED(workers);
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+    for (int j = 1; j < n_threads && !ggml_cpu_spert_on(); j++) {
 #else
     for (int j = 1; j < n_threads; j++) {
+#endif
         int32_t rc = ggml_thread_join(workers[j].thrd, NULL);
         GGML_ASSERT(rc == GGML_EXIT_SUCCESS || rc == GGML_EXIT_ABORTED);
         UNUSED(rc);
     }
-#endif
 
     ggml_mutex_destroy(&threadpool->mutex);
     ggml_cond_destroy(&threadpool->cond);
@@ -4108,7 +4122,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
 
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+    ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
+#else
     set_numa_thread_affinity(state->ith);
+#endif
 
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
@@ -4223,6 +4241,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+    ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+#endif
 
     return 0;
 }
@@ -4352,8 +4374,6 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
     return (thread_ret_t) 0;
 }
 
-#ifndef GGML_USE_CPU_RISCV64_SPACEMIT
-
 // Start processing new graph
 static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int n_threads)
 {
@@ -4386,8 +4406,6 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 
     ggml_mutex_unlock(&threadpool->mutex);
 }
-
-#endif
 
 #endif // GGML_USE_OPENMP
 
@@ -4451,8 +4469,10 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     // no ggml worker pthreads are needed. Creating them would busy-spin on the AI cores and
     // starve the spert tiles. So we skip pthread creation entirely — the threadpool struct is
     // kept only for API compatibility and is never used to compute.
-    (void) cpumask_iter;
-#else
+    if (ggml_cpu_spert_on()) {
+        return threadpool;
+    }
+#endif
     for (int j = 1; j < tpp->n_threads; j++) {
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
 
@@ -4469,7 +4489,6 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
             ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
         }
     }
-#endif
 #endif // GGML_USE_OPENMP
 
     return threadpool;
@@ -4492,7 +4511,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // Spert whole-graph path: bypass threadpool entirely.
     // Launch one spert stream sized to num_prefer_cores (8 on K3), traverse the whole graph
     // inside AI cores. No pthread creation, no TCM wait/release.
-    {
+    if (ggml_cpu_spert_on()) {
         const int n_ai_cores = (int)ggml_backend_cpu_riscv64_spacemit_num_prefer_cores();
         const int n_tiles    = (n_ai_cores > 0 && n_ai_cores < n_threads) ? n_ai_cores : n_threads;
 
@@ -4563,12 +4582,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // Kick all threads to start the new graph
     // (SpacemiT spert path returns early above and never reaches here.)
-#ifndef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_graph_compute_kickoff(threadpool, n_threads);
 
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
-#endif
 #endif
 
     // don't leave affinity set on the main thread

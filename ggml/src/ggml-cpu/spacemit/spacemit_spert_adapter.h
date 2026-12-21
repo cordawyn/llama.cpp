@@ -22,6 +22,7 @@ int spacemit_spert_launch_graph_kernel(
 // No-op when called outside a tile.
 void  spacemit_spert_grid_sync(void);           // whole-grid barrier (replaces ggml_barrier)
 void *spacemit_spert_shared_buffer(long *size); // per-tile TCM scratch
+int   spacemit_spert_in_tile(void);              // 1 inside a tile, else 0
 
 #ifdef __cplusplus
 }
