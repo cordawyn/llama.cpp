@@ -145,6 +145,11 @@ option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
 option(LLAMA_OPENSSL    "llama: use openssl to support HTTPS" ON)
 option(LLAMA_SUBPROCESS "llama-common: use subprocess, required by server tools and server router mode" ${LLAMA_SUBPROCESS_DEFAULT})
 option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured output in common utils" OFF)
+option(LLAMA_SERVER_SMT_MTMD "llama: enable SpacemiT compiled-in SMT media backend" OFF)
+
+if (LLAMA_SERVER_SMT_MTMD)
+    add_compile_definitions(LLAMA_SERVER_SMT_MTMD=1)
+endif()
 
 
 # Required for relocatable CMake package

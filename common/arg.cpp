@@ -899,6 +899,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     arg.c_str(), e.what(), opt.to_string().c_str()));
             }
         }
+
+        // TODO: remove this check after deprecating --mmap|mlock|dio
+        auto has_arg = [&](std::initializer_list<const char *> names) {
+            return std::any_of(names.begin(), names.end(), [&](const char * name) {
+                return seen_args.count(name);
+            });
+        };
+        if (has_arg({"-lm", "--load-mode"}) &&
+            has_arg({"--mlock", "--mmap", "--no-mmap", "-dio", "--direct-io", "-ndio", "--no-direct-io"})) {
+            LOG_WRN("DEPRECATED: `--load-mode` and `--mlock`/`--mmap`/`--direct-io` should not be combined; only the last flag on the command line will take effect\n");
+        }
     };
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
@@ -2640,6 +2651,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_use_gpu = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    add_opt(common_arg(
+        {"--media-backend", "--vision-backend"}, "{auto|mtmd|smt}",
+        string_format("multimodal backend selection (default: %s)", params.media_backend.c_str()),
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "mtmd" && value != "smt") {
+                throw std::invalid_argument("media-backend must be one of: auto, mtmd, smt");
+            }
+            params.media_backend = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_MTMD}).set_env("LLAMA_ARG_MEDIA_BACKEND"));
+    add_opt(common_arg(
+        {"--smt-config-dir"}, "DIR",
+        "path to SMT config directory (config.json + ONNX model files)",
+        [](common_params & params, const std::string & value) {
+            params.smt_config_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_MTMD}).set_env("LLAMA_ARG_SMT_CONFIG_DIR"));
+    add_opt(common_arg(
+        {"--smt-multi-asr"},
+        "enable Qwen3-ASR prompt compatibility on the native SMT media path (default: disabled)",
+        [](common_params & params) {
+            params.smt_multi_asr = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SMT_MULTI_ASR"));
+#endif
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
@@ -4643,7 +4680,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.tts_speaker_file = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--tts-speaker-text"}, "TEXT",
         "transcript of --tts-speaker-file, for models that need it to clone the voice\n"
@@ -4651,7 +4688,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.tts_speaker_text = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
 
     //
     // diffusion params

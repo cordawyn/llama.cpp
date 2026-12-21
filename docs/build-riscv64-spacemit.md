@@ -9,12 +9,31 @@ wget https://github.com/spacemit-com/toolchain/releases/download/v1.2.4/spacemit
 ~~~
 
 2. Build
-Below is the build script: it requires utilizing RISC-V vector instructions for acceleration. Ensure the `GGML_CPU_RISCV64_SPACEMIT` compilation option is enabled. The currently supported optimization version is `RISCV64_SPACEMIT_IME1` and `RISCV64_SPACEMIT_IME2`, corresponding to the `RISCV64_SPACEMIT_IME_SPEC` compilation option. Compiler configurations are defined in the `riscv64-spacemit-linux-gnu-gcc.cmake` file. Please ensure you have installed the RISC-V compiler and set the environment variable via `export RISCV_ROOT_PATH={your_compiler_path}`.
+Below is the build script: it requires utilizing RISC-V vector instructions for acceleration.
+
+The SpacemiT backend is enabled with **`-DGGML_SPACEMIT=ON`** (the standalone `ggml-spacemit`
+backend, `ggml/src/ggml-spacemit`). It consumes the `spine-runtime` (spert) release package as a
+prebuilt dependency, so `SPERT_DIR` must point at the extracted release tree (containing `include/`
+and `lib/`), for example:
+
+```bash
+wget https://github.com/spacemit-com/spine-runtime/releases/download/0.7.5/spine-runtime.riscv64.0.7.5.tar.gz
+tar xzf spine-runtime.riscv64.0.7.5.tar.gz
+export SPERT_DIR=${PWD}/spine-runtime.riscv64.0.7.5
+```
+
+The backend detects the IME (`.vmadot`) instructions your compiler supports and sets
+`RISCV64_SPACEMIT_IME_SPEC` (`RISCV64_SPACEMIT_IME1` / `RISCV64_SPACEMIT_IME2`) automatically.
+`-DGGML_CPU_RISCV64_SPACEMIT` is the legacy in-CPU path and is deprecated: when `GGML_SPACEMIT=ON`
+is set, it is disabled automatically (do not enable both). Compiler configurations are defined in
+the `riscv64-spacemit-linux-gnu-gcc.cmake` file. Please ensure you have installed the RISC-V compiler
+and set the environment variable via `export RISCV_ROOT_PATH={your_compiler_path}`.
 ```bash
 
 cmake -B build \
     -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_CPU_RISCV64_SPACEMIT=ON \
+    -DGGML_SPACEMIT=ON \
+    -DSPERT_DIR=${SPERT_DIR} \
     -DGGML_CPU_REPACK=OFF \
     -DLLAMA_OPENSSL=OFF \
     -DGGML_RVV=ON \
@@ -51,6 +70,11 @@ ${QEMU_ROOT_PATH}/bin/qemu-riscv64 -L ${RISCV_ROOT_PATH_IME1}/sysroot -cpu max,v
 ~~~
 
 ## Run On Device
+
+Building with `GGML_SPACEMIT=ON` alone does not enable the standalone backend at runtime. Before launching the executable, run `export GGML_SPACEMIT_BACKEND=1` and pass `--device SPACEMIT0` to select it.
+
+Pass `-lm none` to read model weights into their assigned backend buffers without using the standard GGUF file mapping. Add `--lazy-mode off` to disable file mapping for tensors that would otherwise be loaded on demand. `SPACEMIT0` stores offloaded weights in its own buffers even when the GGUF is mapped.
+
 On a SpacemiT board the backend reads `marchid` from `/proc/cpuinfo` and selects cores with the variables below. `SPACEMIT_CORE_ARCH` is read only when `/proc/cpuinfo` has no SpacemiT core, which is the QEMU case above. A `0x` prefix on the arch id is optional.
 
 | Variable | Default | Value |
@@ -70,14 +94,15 @@ echo $$ > /proc/set_ai_thread
 
 Set them in the environment of the process you start. For example, to run on A100 cores 8-15:
 ~~~
+export GGML_SPACEMIT_BACKEND=1
 echo $$ > /proc/set_ai_thread
 export SPACEMIT_PERFER_CORE_ARCH=a064
 export SPACEMIT_PERFER_CORE_ID=8,9,10,11,12,13,14,15
 
-${PWD}/build/bin/llama-cli -m ${PWD}/models/Qwen2.5-0.5B-Instruct-Q4_0.gguf -t 8
+${PWD}/build/bin/llama-cli --device SPACEMIT0 -m ${PWD}/models/Qwen2.5-0.5B-Instruct-Q4_0.gguf -t 8
 ~~~
 
-The same variables can be written in front of the command: `SPACEMIT_PERFER_CORE_ARCH=a064 SPACEMIT_PERFER_CORE_ID=8,9,10,11,12,13,14,15 ${PWD}/build/bin/llama-cli ...`. They are read when the process starts.
+The same variables can be written in front of the command: `GGML_SPACEMIT_BACKEND=1 SPACEMIT_PERFER_CORE_ARCH=a064 SPACEMIT_PERFER_CORE_ID=8,9,10,11,12,13,14,15 ${PWD}/build/bin/llama-cli --device SPACEMIT0 ...`. They are read when the process starts.
 
 Each id in `SPACEMIT_PERFER_CORE_ID` must be in range and must have the arch given by `SPACEMIT_PERFER_CORE_ARCH`, otherwise the process aborts. An unknown `SPACEMIT_MEM_BACKEND` aborts with the four names above.
 

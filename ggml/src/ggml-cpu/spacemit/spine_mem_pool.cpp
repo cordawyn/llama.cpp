@@ -585,13 +585,6 @@ class spine_mem_pool_shared_mem final : public spine_mem_pool_manager {
         // keep the existing heap fallback instead of substituting /dev/tcm.
         const int fd = open(SPINE_MEM_POOL_TCM_SYNC_MEM_DEV, O_RDWR | O_SYNC);
         if (fd < 0) {
-            if (errno == ENOENT) {
-                GGML_LOG_DEBUG("CPU_RISCV64_SPACEMIT: %s: %s not available, falling back to heap\n", __func__,
-                               SPINE_MEM_POOL_TCM_SYNC_MEM_DEV);
-            } else {
-                GGML_LOG_ERROR("CPU_RISCV64_SPACEMIT: %s: open(%s) failed, errno=%d\n", __func__,
-                               SPINE_MEM_POOL_TCM_SYNC_MEM_DEV, errno);
-            }
             return false;
         }
 

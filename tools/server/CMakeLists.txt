@@ -13,6 +13,8 @@ add_library(${TARGET} STATIC
     server-queue.h
     server-common.cpp
     server-common.h
+    server-media.cpp
+    server-media.h
     server-decision.cpp
     server-decision.h
     server-context.cpp
@@ -37,7 +39,7 @@ endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PUBLIC llama-common mtmd llama-media ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
 # llama-server-impl: server logic, reusable by app
@@ -57,6 +59,12 @@ add_library(${TARGET}
     server-service.cpp
     server-service.h
 )
+if (LLAMA_SERVER_SMT_MTMD)
+    target_sources(${TARGET} PRIVATE
+        server-tts.cpp
+        server-tts.h
+    )
+endif()
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

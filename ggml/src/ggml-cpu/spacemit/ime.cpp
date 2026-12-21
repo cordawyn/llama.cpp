@@ -14,6 +14,7 @@
 #include "repack.h"
 #include "rvv_kernels.h"
 #include "spine_mem_pool.h"
+#include "spacemit_spert_adapter.h"
 #include "traits.h"
 #include "vec.h"
 
@@ -349,8 +350,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
         uintptr_t ws_ptr = reinterpret_cast<uintptr_t>(params->wdata);
 
-        void *        tcm_buffer      = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer;
-        const int64_t tcm_buffer_size = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size;
+        long          tcm_buffer_size = 0;
+        void *        tcm_buffer      = spacemit_spert_shared_buffer(&tcm_buffer_size);
 
         auto * quant_a_buffer = reinterpret_cast<uint8_t *>(ws_ptr);
 
@@ -364,7 +365,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         const size_t barrier_idx = static_cast<size_t>(ith / 2);
 
         GGML_ASSERT(global_spine_env_info.init_barrier != nullptr);
-        GGML_ASSERT(barrier_idx < spine_init_barrier_count);
+        GGML_ASSERT(barrier_idx < static_cast<int64_t>(spine_init_barrier_count));
         spine_barrier_t * cur_barrier = &global_spine_env_info.init_barrier[barrier_idx];
 
         if (gemm_m == 1) {
@@ -399,7 +400,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
             }
         }
 
-        ggml_barrier(params->threadpool);
+        spacemit_spert_grid_sync();
 
         const int64_t gemm_m_stride     = gemm_n / gemm_m > 64 ? gemm_m : 16;
         const int64_t gemm_m_blocked    = spacemit_kernels::div_round_up(gemm_m, gemm_m_stride);
@@ -450,55 +451,90 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
             }
             uint8_t * b_col_zp = block_type_has_zp<BLOC_TYPE>() ? b_col : nullptr;
 
-            int64_t ni      = ith * NB_COLS;
-            int64_t nb_real = std::min(gemm_n - ni, NB_COLS);
+            if constexpr ((std::is_same_v<BLOC_TYPE, block_q4_0> && INTER_SIZE == 256 && NB_COLS == 32) ||
+                          (std::is_same_v<BLOC_TYPE, block_q8_0> && INTER_SIZE == 32  && NB_COLS == 32)) {
+                // Wide Q8 output heads amortize the staged copy and stream more efficiently through TCM.
+                constexpr int64_t max_direct_q8_tiles = 64;
+                const bool direct_q8_supported = !std::is_same_v<BLOC_TYPE, block_q8_0> ||
+                                                 gemm_n <= 2 * NB_COLS * max_direct_q8_tiles;
+                if (gemm_m == 1 && a_row != quant_a_buffer && direct_q8_supported) {
+                    spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
+                    int64_t tile_cols = 2 * NB_COLS;
+                    if constexpr (std::is_same_v<BLOC_TYPE, block_q4_0>) {
+                        tile_cols = 4 * NB_COLS;
+                    }
+                    for (int64_t ni = (int64_t) ith * tile_cols; ni < gemm_n; ni += tile_cols * nth) {
+                        const int64_t nb_real  = std::min(gemm_n - ni, tile_cols);
+                        uint8_t *     b_row    = reinterpret_cast<uint8_t *>(w_data) + ni * row_stride_b;
+                        uint8_t *     b_row_zp = block_type_has_zp<BLOC_TYPE>() ? b_row : nullptr;
+                        gemm_kernel(b_blk_len, a_row, b_row, b_row_zp, output + ni, 1, nb_real, b_k_blks, gemm_n);
+                    }
+                    return;
+                }
+            }
 
-            if (ith % 2 == 0 && nb_real > 0) {
-                spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni * row_stride_b,
-                                                per_nb_cols_wsize);
+            const bool has_pair = ((ith & 1) != 0) || (ith + 1 < nth);
+
+            const int64_t ni0     = (int64_t) ith * NB_COLS;
+            const bool    active0 = ni0 < gemm_n;
+            const int64_t nb0     = active0 ? std::min(gemm_n - ni0, (int64_t) NB_COLS) : 0;
+
+            if (ith % 2 == 0 && active0) {
+                spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
+                                                nb0 * row_stride_b);
                 if (a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
             }
 
-            spine_barrier_wait(cur_barrier);
+            if (has_pair) {
+                spine_barrier_wait(cur_barrier);
+            }
 
-            if (ith % 2 != 0 && nb_real > 0) {
+            if (ith % 2 != 0 && active0) {
                 if (a_row != quant_a_buffer) {
                     spacemit_kernels::rvv::memcpy1d(a_row, quant_a_buffer, gemm_workspace_size);
                 }
-                spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni * row_stride_b,
-                                                per_nb_cols_wsize);
+                spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + ni0 * row_stride_b,
+                                                nb0 * row_stride_b);
             }
 
-            for (; ni < gemm_n; ni += NB_COLS * nth) {
-                int64_t rows_remaining = gemm_m;
-                float * c_blk          = output + ni;
-                auto *  a_row_cur      = a_row;
+            const int64_t base_start = (int64_t) (ith & ~1) * NB_COLS;
+            const int64_t lane_off   = (int64_t) (ith & 1) * NB_COLS;
+            for (int64_t base = base_start; base < gemm_n; base += NB_COLS * nth) {
+                const int64_t ni      = base + lane_off;
+                const bool    active  = ni < gemm_n;
+                const int64_t nb_real = active ? std::min(gemm_n - ni, (int64_t) NB_COLS) : 0;
 
-                if (ith % 2 != 0) {
+                if (has_pair && ith % 2 != 0) {
                     spine_barrier_wait(cur_barrier);
                 }
 
-                while (rows_remaining > 0) {
-                    auto rows_handled = gemm_kernel(b_blk_len, a_row_cur, b_col, b_col_zp, c_blk, rows_remaining,
-                                                    nb_real, b_k_blks, gemm_n);
+                if (active) {
+                    int64_t rows_remaining = gemm_m;
+                    float * c_blk          = output + ni;
+                    auto *  a_row_cur      = a_row;
 
-                    c_blk += rows_handled * gemm_n;
-                    a_row_cur += rows_handled * row_stride_a;
+                    while (rows_remaining > 0) {
+                        auto rows_handled = gemm_kernel(b_blk_len, a_row_cur, b_col, b_col_zp, c_blk, rows_remaining,
+                                                        nb_real, b_k_blks, gemm_n);
 
-                    rows_remaining -= rows_handled;
+                        c_blk += rows_handled * gemm_n;
+                        a_row_cur += rows_handled * row_stride_a;
+
+                        rows_remaining -= rows_handled;
+                    }
                 }
 
-                if (ith % 2 == 0) {
+                if (has_pair && ith % 2 == 0) {
                     spine_barrier_wait(cur_barrier);
                 }
 
                 const int64_t next_ni = ni + NB_COLS * nth;
                 if (next_ni < gemm_n) {
-                    nb_real = std::min(gemm_n - next_ni, NB_COLS);
+                    const int64_t next_nb = std::min(gemm_n - next_ni, (int64_t) NB_COLS);
                     spacemit_kernels::rvv::memcpy1d(b_col, reinterpret_cast<uint8_t *>(w_data) + next_ni * row_stride_b,
-                                                    per_nb_cols_wsize);
+                                                    next_nb * row_stride_b);
                 }
             }
         } else {
@@ -719,10 +755,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         const size_t barrier_idx = static_cast<size_t>(ith / 2);
 
         GGML_ASSERT(global_spine_env_info.init_barrier != nullptr);
-        GGML_ASSERT(barrier_idx < spine_init_barrier_count);
+        GGML_ASSERT(barrier_idx < static_cast<int64_t>(spine_init_barrier_count));
         spine_barrier_t * cur_barrier = &global_spine_env_info.init_barrier[barrier_idx];
 
-        ggml_barrier(params->threadpool);
+        spacemit_spert_grid_sync();
 
         const size_t row_stride_b      = b_k_blks * get_repacked_block_type_size<BLOC_TYPE, INTER_SIZE, NB_COLS>();
         const size_t expert_b_stride   = ne01 * row_stride_b;
@@ -731,8 +767,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         std::array<const uint8_t *, 2> src_workspaces;
         std::array<float *, 2>         dst_workspaces;
 
-        auto *     tcm_buffer      = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer;
-        const auto tcm_buffer_size = ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size;
+        long       tcm_buffer_size = 0;
+        auto *     tcm_buffer      = spacemit_spert_shared_buffer(&tcm_buffer_size);
 
         const auto valid_ep_count_t  = valid_ep_count[0];
         const auto valid_act_count_t = valid_act_count[0];
@@ -745,6 +781,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
         if (valid_ep_count_t % nth == 0 && tcm_buffer != nullptr && valid_ep_count_t == n_as &&
             valid_act_count_t == n_as && per_nb_cols_wsize <= tcm_buffer_size) {
+            const bool has_pair = ((ith & 1) != 0) || (ith + 1 < nth);
+
             for (int64_t valid_id = ith; valid_id < valid_ep_count_t; valid_id += nth) {
                 const int64_t cur_a = valid_matrix_row_counts[valid_id];
 
@@ -776,7 +814,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
                     }
                 }
 
-                spine_barrier_wait(cur_barrier);
+                if (has_pair) {
+                    spine_barrier_wait(cur_barrier);
+                }
 
                 if (ith % 2 != 0) {
                     if (a_row != src1_col) {
@@ -788,13 +828,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
                 int64_t nb_real = std::min(ne01, NB_COLS);
                 for (int64_t ni = 0; ni < ne01; ni += NB_COLS) {
-                    if (ith % 2 != 0) {
+                    if (has_pair && ith % 2 != 0) {
                         spine_barrier_wait(cur_barrier);
                     }
 
                     gemm_kernel(b_blk_len, a_row, b_col, b_col_zp, c_blk + ni, 1, nb_real, b_k_blks, ne01);
 
-                    if (ith % 2 == 0) {
+                    if (has_pair && ith % 2 == 0) {
                         spine_barrier_wait(cur_barrier);
                     }
 
@@ -1053,6 +1093,23 @@ class tensor_traits_common : public tensor_traits_base {
                         ggml_compute_forward_div(params, op);
                         return true;
                 }
+            case GGML_OP_UNARY:
+                switch (ggml_get_unary_op(op)) {
+                    case GGML_UNARY_OP_TANH:
+                        spacemit_kernels::rvv::forward_unary_tanh_f32(params, op);
+                        return true;
+                    case GGML_UNARY_OP_GELU:
+                        spacemit_kernels::rvv::forward_unary_gelu_f32(params, op);
+                        return true;
+                    default:
+                        return false;
+                }
+            case GGML_OP_GLU:
+                if (ggml_get_glu_op(op) == GGML_GLU_OP_GEGLU && op->src[0]->type == GGML_TYPE_F32) {
+                    spacemit_kernels::rvv::forward_glu_geglu_f32(params, op);
+                    return true;
+                }
+                return false;
             case GGML_OP_FLASH_ATTN_EXT:
                 // K/V row lists and bias are handled by the generic CPU path
                 if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
@@ -1226,36 +1283,26 @@ class tensor_traits_common : public tensor_traits_base {
         //     nchunk = nth;
         // }
 
-        int64_t nchunk = nth;
-
-        if (ith == 0) {
-            // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-            ggml_threadpool_chunk_set(params->threadpool, nth);
-        }
-
-        ggml_barrier(params->threadpool);
+        const int64_t nchunk = nth;
 
         // The number of elements in each chunk
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
-        // The first chunk comes from our thread_id, the rest will get auto-assigned.
-        int current_chunk = ith;
+        long   tcm_size = 0;
+        void * tcm_buf  = spacemit_spert_shared_buffer(&tcm_size);
 
-        while (current_chunk < nchunk) {
+        const int current_chunk = ith;
+        if (current_chunk < nchunk) {
             const int64_t ir0 = dr * current_chunk;
             const int64_t ir1 = MIN(ir0 + dr, nr);
 
             if (use_tiled) {
                 spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
-                    params, dst, ir0, ir1, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
-                    ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
+                    params, dst, ir0, ir1, tcm_buf, tcm_size);
             } else {
                 spacemit_kernels::rvv::forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(
-                    params, dst, ir0, ir1, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
-                    ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
+                    params, dst, ir0, ir1, tcm_buf, tcm_size);
             }
-
-            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
         }
     }
 
@@ -1723,6 +1770,21 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             case GGML_OP_CONCAT:
             case GGML_OP_GATED_DELTA_NET:
                 return (ggml::cpu::tensor_traits *) (&ggml::cpu::riscv64_spacemit::rvv_impl);
+            case GGML_OP_UNARY:
+                if (ggml_get_unary_op(op) == GGML_UNARY_OP_TANH && op->src[0]->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(op->src[0])) {
+                    return (ggml::cpu::tensor_traits *) (&ggml::cpu::riscv64_spacemit::rvv_impl);
+                }
+                if (ggml_get_unary_op(op) == GGML_UNARY_OP_GELU && op->src[0]->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(op->src[0])) {
+                    return (ggml::cpu::tensor_traits *) (&ggml::cpu::riscv64_spacemit::rvv_impl);
+                }
+                break;
+            case GGML_OP_GLU:
+                if (ggml_get_glu_op(op) == GGML_GLU_OP_GEGLU && op->src[0]->type == GGML_TYPE_F32) {
+                    return (ggml::cpu::tensor_traits *) (&ggml::cpu::riscv64_spacemit::rvv_impl);
+                }
+                break;
             default:
                 // GGML_ABORT("fatal error");
                 break;
@@ -1756,6 +1818,25 @@ ggml_backend_buffer_type_t ggml_backend_cpu_riscv64_spacemit_buffer_type(void) {
     return &ggml_backend_cpu_buffer_type_riscv64_spacemit;
 }
 
+namespace {
+
+static int ggml_spacemit_ai_cpu_id_for_thread(int thread_n) {
+    const auto & perfer_core_ids = ggml::cpu::riscv64_spacemit::global_spine_env_info.perfer_core_ids;
+    if (thread_n < 0 || static_cast<size_t>(thread_n) >= perfer_core_ids.size()) {
+        GGML_ABORT("thread_n %d exceeds perfer_core_ids size %zu\n", thread_n, perfer_core_ids.size());
+    }
+
+    return perfer_core_ids[static_cast<size_t>(thread_n)] -
+           ggml::cpu::riscv64_spacemit::global_spine_env_info.aicpu_id_offset;
+}
+
+static void * ggml_spacemit_tcm_buffer_for_thread(int thread_n) {
+    const int ai_cpu_id = ggml_spacemit_ai_cpu_id_for_thread(thread_n);
+    return ggml::cpu::riscv64_spacemit::spine_mem_pool_tcm_mem_get(ai_cpu_id);
+}
+
+}  // namespace
+
 extern "C" {
 static int bind_ai_thread() {
     int  fd, bytes;
@@ -1779,54 +1860,7 @@ static int bind_ai_thread() {
     return 0;
 }
 
-void ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(int thread_n) {
-    int cpu_id = sched_getcpu();
-    if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
-        !((1 << cpu_id) & ggml::cpu::riscv64_spacemit::global_spine_env_info.cpu_mask)) {
-        GGML_PRINT_DEBUG("bind_ai_thread for thread %d, pid %d\n", thread_n, getpid());
-        bind_ai_thread();
-    }
-
-    if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_tcm &&
-        ggml::cpu::riscv64_spacemit::tls_context.cpu_id == -1) {
-        CPU_ZERO(&(ggml::cpu::riscv64_spacemit::tls_context.cpuset));
-        pthread_t    main_thread     = pthread_self();
-        const auto & perfer_core_ids = ggml::cpu::riscv64_spacemit::global_spine_env_info.perfer_core_ids;
-        if (thread_n < 0 || static_cast<size_t>(thread_n) >= perfer_core_ids.size()) {
-            GGML_ABORT("thread_n %d exceeds perfer_core_ids size %zu\n", thread_n, perfer_core_ids.size());
-        }
-        auto perfer_cpu_id = perfer_core_ids[static_cast<size_t>(thread_n)];
-        CPU_SET(perfer_cpu_id, &(ggml::cpu::riscv64_spacemit::tls_context.cpuset));
-        int s =
-            pthread_setaffinity_np(main_thread, sizeof(cpu_set_t), &(ggml::cpu::riscv64_spacemit::tls_context.cpuset));
-        if (s != 0) {
-            GGML_ABORT("set thread affinity error for thread_n %d, cpu_id %d\n", thread_n, perfer_cpu_id);
-        }
-
-        int ai_cpu_id = perfer_cpu_id - ggml::cpu::riscv64_spacemit::global_spine_env_info.aicpu_id_offset;
-        ggml::cpu::riscv64_spacemit::tls_context.cpu_id = ai_cpu_id;
-        ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer =
-            ggml::cpu::riscv64_spacemit::spine_mem_pool_tcm_mem_get(ai_cpu_id);
-        ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size =
-            ggml::cpu::riscv64_spacemit::global_spine_env_info.tcm_blk_size;
-    }
-
-    if (ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer != nullptr) {
-        void * rt =
-            ggml::cpu::riscv64_spacemit::spine_mem_pool_tcm_mem_wait(ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
-        if (rt == nullptr) {
-            GGML_ABORT("wait tcm buffer failed for cpu_id: %d", ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
-        }
-    }
-}
-
-void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int thread_n) {
-    if (ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer != nullptr) {
-        auto rt = ggml::cpu::riscv64_spacemit::spine_mem_pool_tcm_mem_release(
-            ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
-        if (rt != 0) {
-            GGML_ABORT("release tcm buffer failed for cpu_id: %d", ggml::cpu::riscv64_spacemit::tls_context.cpu_id);
-        }
-    }
+int ggml_backend_cpu_riscv64_spacemit_num_prefer_cores(void) {
+    return ggml::cpu::riscv64_spacemit::global_spine_env_info.num_perfer_cores;
 }
 }

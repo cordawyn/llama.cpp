@@ -6,15 +6,14 @@
 extern "C" {
 #endif
 
-ggml_backend_buffer_type_t ggml_backend_cpu_riscv64_spacemit_buffer_type(void);
+GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_riscv64_spacemit_buffer_type(void);
 
-void ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(int thread_n);
+// Returns the number of preferred (AI) cores, e.g. 8 on K3.
+GGML_API int ggml_backend_cpu_riscv64_spacemit_num_prefer_cores(void);
 
-void ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(int thread_n);
+GGML_API void * ggml_backend_cpu_riscv64_spacemit_alloc_shared(size_t size, size_t alignment);
 
-void * ggml_backend_cpu_riscv64_spacemit_alloc_shared(size_t size, size_t alignment);
-
-void ggml_backend_cpu_riscv64_spacemit_free_shared(void * ptr);
+GGML_API void ggml_backend_cpu_riscv64_spacemit_free_shared(void * ptr);
 
 #ifdef __cplusplus
 }

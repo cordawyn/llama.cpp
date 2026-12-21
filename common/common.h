@@ -647,6 +647,11 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    std::string media_backend = "auto"; // multimodal backend: auto|mtmd|smt
+    std::string smt_config_dir;         // SMT config dir (config.json + ONNX)
+    bool smt_multi_asr = false;         // use the legacy Qwen3-ASR prompt form on SMT media
+#endif
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
     int image_max_tokens = -1;

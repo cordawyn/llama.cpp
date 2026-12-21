@@ -234,6 +234,7 @@ option(GGML_WEBGPU                          "ggml: use WebGPU"                  
 option(GGML_WEBGPU_DEBUG                    "ggml: enable WebGPU debug output"                OFF)
 option(GGML_WEBGPU_CPU_PROFILE              "ggml: enable WebGPU profiling (CPU)"             OFF)
 option(GGML_WEBGPU_GPU_PROFILE              "ggml: enable WebGPU profiling (GPU)"             OFF)
+option(GGML_BUILD_PROFILE                   "ggml: enable ggml trace profiler (GGML_TRACE=1)" OFF)
 option(GGML_WEBGPU_JSPI                     "ggml: use JSPI for WebGPU"                       ON)
 option(GGML_ZDNN                            "ggml: use zDNN"                                  OFF)
 option(GGML_VIRTGPU                         "ggml: use the VirtGPU/Virglrenderer API Remoting frontend"     OFF)
@@ -278,6 +279,8 @@ set   (GGML_OPENCL_TARGET_VERSION "300" CACHE STRING
 
 option(GGML_HEXAGON                         "ggml: enable Hexagon backend"                    OFF)
 option(GGML_HEXAGON_STUB                    "ggml: build Hexagon backend with stubbed HTP/FastRPC (no Hexagon SDK)" OFF)
+
+option(GGML_SPACEMIT                        "ggml: enable SpacemiT backend"                   OFF)
 
 # toolchain for vulkan-shaders-gen
 set   (GGML_VULKAN_SHADERS_GEN_TOOLCHAIN "" CACHE FILEPATH "ggml: toolchain file for vulkan-shaders-gen")

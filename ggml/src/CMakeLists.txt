@@ -200,6 +200,8 @@ add_library(ggml-base
             ggml-threading.h
             ggml-quants.c
             ggml-quants.h
+            ggml-profile.c
+            ../include/ggml-profile.h
             gguf.cpp)
 
 set_target_properties(ggml-base PROPERTIES
@@ -210,6 +212,9 @@ set_target_properties(ggml-base PROPERTIES
 configure_file(ggml-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h @ONLY)
 
 target_include_directories(ggml-base PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+if (GGML_BUILD_PROFILE)
+    target_compile_definitions(ggml-base PUBLIC GGML_BUILD_PROFILE)
+endif()
 
 # icx/icpx default to -fp-model=fast, which contracts and reassociates the reference quantizers, so their output
 # depends on the compiler; keep ggml-base IEEE-exact so the CPU reference matches gcc/clang builds
@@ -612,6 +617,7 @@ ggml_add_backend(WebGPU)
 ggml_add_backend(zDNN)
 ggml_add_backend(OpenCL)
 ggml_add_backend(Hexagon)
+ggml_add_backend(Spacemit)
 ggml_add_backend(ZenDNN)
 ggml_add_backend(OPENVINO)
 

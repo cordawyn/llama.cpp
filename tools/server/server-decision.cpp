@@ -100,8 +100,8 @@ static void decision_check_box_media(const std::vector<server_decision_question>
     for (size_t i = 0; i < tokens.size(); i++) {
         if (tokens[i] == LLAMA_TOKEN_NULL) {
             const auto & chunk = tokens.find_chunk(i);
-            n_images += mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE;
-            i += mtmd_input_chunk_get_n_tokens(chunk.get()) - 1;
+            n_images += chunk->mtmd_type() == MTMD_INPUT_CHUNK_TYPE_IMAGE;
+            i += chunk->n_tokens() - 1;
         }
     }
     if (n_images != 1) {
@@ -1989,8 +1989,8 @@ void server_decision_context::fill_task_d1omni(
         for (size_t i = 0; i < media.size(); i++) {
             if (media[i] == LLAMA_TOKEN_NULL) {
                 const auto & chunk = media.find_chunk(i);
-                is_audio = is_audio || mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_AUDIO;
-                i += mtmd_input_chunk_get_n_tokens(chunk.get()) - 1;
+                is_audio = is_audio || chunk->type() == server_media_chunk_type::audio;
+                i += chunk->n_tokens() - 1;
             }
         }
     }
@@ -2227,8 +2227,8 @@ void server_decision_context::fill_task_set(
                     continue;
                 }
                 const auto & chunk = tokens.find_chunk(i);
-                task.tokens.push_back(chunk.get());
-                i += mtmd_input_chunk_get_n_tokens(chunk.get());
+                task.tokens.push_back(*chunk);
+                i += chunk->n_tokens();
             }
         } else {
             for (const llama_token token : common_tokenize(vocab, text, false, true)) {

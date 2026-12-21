@@ -59,7 +59,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
-    target_include_directories(${GGML_CPU_NAME} PRIVATE . ggml-cpu)
+    target_include_directories(${GGML_CPU_NAME} PRIVATE . ggml-cpu ../../include)
+    if (GGML_BUILD_PROFILE)
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_BUILD_PROFILE)
+    endif()
 
     if (APPLE AND GGML_ACCELERATE)
         find_library(ACCELERATE_FRAMEWORK Accelerate)
@@ -485,7 +488,36 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         if (GGML_CPU_RISCV64_SPACEMIT)
             include(ggml-cpu/cmake/FindSMTIME.cmake)
             target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_RISCV64_SPACEMIT ${RISCV64_SPACEMIT_IME_SPEC})
+            set_target_properties(${GGML_CPU_NAME} PROPERTIES
+                C_VISIBILITY_PRESET hidden
+                CXX_VISIBILITY_PRESET hidden)
+
+            # spine-runtime (spert) is consumed as a prebuilt release package, not a submodule.
+            # Point SPERT_DIR at the extracted release tree (contains include/ and lib/), e.g.
+            #   https://github.com/spacemit-com/spine-runtime/releases -> spine-runtime.riscv64.<ver>
+            # Mirrors how SPACEMIT_ORT_DIR is passed in build_spacemit.sh.
+            if (NOT DEFINED SPERT_DIR)
+                if (DEFINED ENV{SPERT_DIR})
+                    set(SPERT_DIR $ENV{SPERT_DIR})
+                endif()
+            endif()
+            if (NOT SPERT_DIR)
+                message(FATAL_ERROR "SPERT_DIR is not set. Point it at the extracted spine-runtime release (with include/ and lib/).")
+            endif()
+            find_library(SPERT_LIB NAMES spert PATHS ${SPERT_DIR}/lib NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+            message(STATUS "SpacemiT IME backend enabled, using spine-runtime at ${SPERT_DIR} (${SPERT_LIB})")
+            target_include_directories(${GGML_CPU_NAME} PRIVATE ${SPERT_DIR}/include)
+            target_link_libraries(${GGML_CPU_NAME} PRIVATE ${SPERT_LIB})
+            # libggml-cpu.so carries NEEDED libspert.so.1; downstream targets that link it must
+            # be able to resolve that indirect dependency at link time. Propagate the spert lib
+            # dir as a public link directory and an rpath-link flag so executables/libs that
+            # depend on ggml-cpu can find libspert.so.1 without failing with undefined refs.
+            target_link_directories(${GGML_CPU_NAME} PUBLIC ${SPERT_DIR}/lib)
+            target_link_options(${GGML_CPU_NAME} PUBLIC "-Wl,-rpath-link,${SPERT_DIR}/lib")
+
             list(APPEND GGML_CPU_SOURCES
+                ggml-cpu/spacemit/spacemit_spert_adapter.h
+                ggml-cpu/spacemit/spacemit_spert_adapter.cpp
                 ggml-cpu/spacemit/ime.cpp
                 ggml-cpu/spacemit/ime.h
                 ggml-cpu/spacemit/spine_mem_pool.cpp
@@ -539,9 +571,12 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 string(APPEND MARCH_STR "_zba")
             endif()
             if (GGML_CPU_RISCV64_SPACEMIT)
-                # `xsmtvdotii' is only required for GCC >= 15.
-                if (CMAKE_C_COMPILER_ID STREQUAL "GNU" AND
-                    CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+                # `xsmtvdotii' is required for GCC >= 15 and for Clang
+                # (the SpacemiT musl/OHOS clang toolchain needs it to emit
+                # the IME `vmadot` family of instructions).
+                if ((CMAKE_C_COMPILER_ID STREQUAL "GNU" AND
+                     CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 15) OR
+                    CMAKE_C_COMPILER_ID MATCHES "Clang")
                     string(APPEND MARCH_STR "_xsmtvdotii")
                 endif()
             endif()

@@ -135,6 +135,10 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+        // True for a tensor whose storage is read by another scheduler split.
+        // This includes reads through views and directly shared buffers.
+        bool (*is_split_export)(const void * exports, const struct ggml_tensor * tensor);
+        const void * exports;
     };
 
     struct ggml_backend_i {

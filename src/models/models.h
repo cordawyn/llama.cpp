@@ -2394,7 +2394,6 @@ struct llama_model_minicpm5_moe : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
-
 struct llama_model_ergo : public llama_model_base {
     llama_model_ergo(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -2406,7 +2405,6 @@ struct llama_model_ergo : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
-
 struct llama_model_beam : public llama_model_base {
     llama_model_beam(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -3240,6 +3238,10 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
 };
 
 struct llama_model_qwen4exp : public llama_model_base {
+#if defined(GGML_USE_SPACEMIT)
+    bool ple_local = false;
+#endif
+
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;

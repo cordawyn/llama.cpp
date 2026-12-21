@@ -74,6 +74,11 @@ template <typename T> void forward_concat(ggml_compute_params * params, ggml_ten
 
 template <ggml_op op_type, typename T> void forward_binary(ggml_compute_params * params, ggml_tensor * op);
 
+void forward_unary_tanh_f32(ggml_compute_params * params, ggml_tensor * op);
+void forward_unary_gelu_f32(ggml_compute_params * params, ggml_tensor * op);
+
+void forward_glu_geglu_f32(ggml_compute_params * params, ggml_tensor * op);
+
 template <typename T> void forward_sum_rows(const ggml_compute_params * params, ggml_tensor * op);
 
 template <typename T> void forward_repeat_nrows(ggml_compute_params * params, ggml_tensor * op);

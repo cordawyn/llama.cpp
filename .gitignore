@@ -152,3 +152,5 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+/.agents/workspace/
+/.agents/history/

@@ -6,12 +6,17 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
+#include "media-worker.h"
+#include "server-media.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#if defined(LLAMA_SERVER_SMT_MTMD)
+#include "multi-asr-service.h"
+#endif
 
 #include "build-info.h"
 #include "common.h"
@@ -286,6 +291,7 @@ struct server_slot {
     common_memory mem;
 
     // multimodal
+    server_media_context * media = nullptr;
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
 
@@ -963,7 +969,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     const auto & chunk = input_tokens.find_chunk(idx);
 
     mbatch.reset(mtmd_batch_init(mctx));
-    int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
+    int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk->mtmd.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
 
     // try batching as much as possible
@@ -974,7 +980,10 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
         if (next_chunk == nullptr) {
             break;
         }
-        res = mtmd_batch_add_chunk(mbatch.get(), next_chunk->get());
+        if (!(*next_chunk)->is_mtmd()) {
+            break; // SMT media embedding chunks are decoded separately in process_mtmd_chunk()
+        }
+        res = mtmd_batch_add_chunk(mbatch.get(), (*next_chunk)->mtmd.get());
         n_added += (res == 0 ? 1 : 0);
         idx_cur = next_idx;
         SLT_DBG(slot, "try adding media chunk idx = %zu to batch, res = %d\n", next_idx, res);
@@ -984,7 +993,11 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
-    res = mtmd_batch_encode(mbatch.get());
+    if (slot.media != nullptr) {
+        res = slot.media->encode_mtmd_batch(mbatch.get());
+    } else {
+        res = mtmd_batch_encode(mbatch.get());
+    }
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -993,21 +1006,45 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     return 0;
 }
 
-// returns 0 on success
-// caller need to update prompt.tokens after a successful call to keep track of the processing progress
-// note: this is not a member of server_slot because we want to run it inside yield_to_queue
-//       slot is passed as const to avoid accidental modification of the slot state
-//       some pointers are allowed to be used, they are not used by to_json()
 static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
-    GGML_ASSERT(slot.mctx);
-    const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
     int32_t res = 0;
 
+    // SMT media backend: decode the precomputed embedding chunk directly
+    // (no mtmd context is used on this path, slot.mctx may be null)
+    if (chunk->is_embd()) {
+        if (slot.media == nullptr || chunk->embd == nullptr) {
+            return -1;
+        }
+
+        const char * name = chunk->type() == server_media_chunk_type::audio ? "audio" : "image";
+        SLT_INF(slot, "processing %s prefill (smt)...\n", name);
+        const int64_t t0 = ggml_time_ms();
+        llama_pos n_past = slot.prompt.tokens.pos_next();
+        res = slot.media->decode_embd_chunk(
+                slot.ctx_tgt,
+                *chunk->embd,
+                n_past,
+                slot.id,
+                llama_n_batch(slot.ctx_tgt),
+                /* logits_last */ true);
+        SLT_INF(slot, "%s prefill (smt) processed in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
+        if (res != 0) {
+            SLT_ERR(slot, "failed to decode SMT media chunk, idx = %zu, res = %d\n", idx, res);
+            return -1;
+        }
+        n_tokens_out = chunk->n_tokens();
+        return 0;
+    }
+
+    GGML_ASSERT(slot.mctx);
+    const auto & mctx = slot.mctx;
+    GGML_ASSERT(chunk->mtmd != nullptr);
+
     auto try_decode = [&]() -> int32_t {
         if (mbatch) {
-            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk->mtmd.get());
             if (embd) {
                 struct cb_data_t {
                     common_speculative * spec;
@@ -1033,7 +1070,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                 res = mtmd_helper_decode_image_chunk(
                     mctx,
                     slot.ctx_tgt,
-                    chunk.get(),
+                    chunk->mtmd.get(),
                     embd,
                     slot.prompt.tokens.pos_next(),
                     slot.id,
@@ -1046,7 +1083,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                     SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
                     return -1;
                 }
-                n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+                n_tokens_out = chunk->n_tokens();
                 return 0; // success
             }
         }
@@ -1113,11 +1150,15 @@ public:
     //  - and, with thread-safe APIs (e.g., tokenizer calls)
     llama_model * model_tgt = nullptr;
 
+    server_media_context * media = nullptr;
     mtmd_context * mctx = nullptr;
     mtmd_helper_cap mtmd_cap = {};
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    std::unique_ptr<smt_multi_asr_service> smt_asr_service;
+#endif
 
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
@@ -1171,6 +1212,7 @@ private:
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
+    std::unique_ptr<server_media_context> media_init;
 
     llama_context * ctx_tgt = nullptr;
 
@@ -1256,6 +1298,9 @@ private:
     void destroy() {
         flush_prompt_cache();
 
+#if defined(LLAMA_SERVER_SMT_MTMD)
+        smt_asr_service.reset();
+#endif
         spec.reset();
         spec_init.reset();
 
@@ -1267,7 +1312,8 @@ private:
         ctx_tgt = nullptr;
         model_tgt = nullptr;
 
-        mtmd_free(mctx);
+        media_init.reset();
+        media = nullptr;
         mctx = nullptr;
     }
 
@@ -1336,6 +1382,14 @@ private:
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
+#if defined(LLAMA_SERVER_SMT_MTMD)
+        const bool has_smt_media = !params.smt_config_dir.empty() &&
+                (params.media_backend == "auto" || params.media_backend == "smt");
+        const bool use_multi_asr = has_smt_media && !has_mmproj && params.smt_multi_asr;
+#else
+        const bool has_smt_media = false;
+        const bool use_multi_asr = false;
+#endif
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
@@ -1349,6 +1403,8 @@ private:
             }
             if (has_mmproj) {
                 stages.push_back("mmproj_model");
+            } else if (has_smt_media) {
+                stages.push_back("media_model");
             }
             load_progress_text.stages   = stages;
             load_progress_mmproj.stages = stages;
@@ -1358,6 +1414,18 @@ private:
             load_progress_callback(0.0f, &load_progress_text);
         }
 
+        std::unique_ptr<media_worker> media_worker_init;
+        // SMT multi-ASR uses the normal server media path. The media worker
+        // serializes encoder calls; server slots continuous-batch decoding.
+        if (has_mmproj || (has_smt_media && !use_multi_asr)) {
+            std::string worker_backend = "mtmd";
+#if defined(LLAMA_SERVER_SMT_MTMD)
+            if (params_base.media_backend == "smt" || (params_base.media_backend == "auto" && !has_mmproj && has_smt_media)) {
+                worker_backend = "smt";
+            }
+#endif
+            media_worker_init.reset(new media_worker(worker_backend));
+        }
 
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
@@ -1428,7 +1496,9 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        llama_init = common_init_from_params(params_base);
+        // In dedicated multi-ASR mode llama-server owns only the model. The
+        // sole llama_context is created and scheduled by multi-ASR below.
+        llama_init = common_init_from_params(params_base, use_multi_asr);
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1438,7 +1508,9 @@ private:
             return false;
         }
 
-        if (ctx_tgt == nullptr) {
+        // In dedicated multi-ASR mode the context is created by the scheduler
+        // below, so the null check is deferred until after that block.
+        if (ctx_tgt == nullptr && !use_multi_asr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
@@ -1459,9 +1531,31 @@ private:
             return false;
         }
 
-        n_ctx = llama_n_ctx(ctx_tgt);
-
         add_bos_token = llama_vocab_get_add_bos(vocab);
+
+#if defined(LLAMA_SERVER_SMT_MTMD)
+        if (use_multi_asr) {
+            try {
+                smt_asr_service = std::make_unique<smt_multi_asr_service>();
+                smt_asr_service->init(model_tgt, params_base);
+                ctx_tgt = smt_asr_service->context();
+                if (ctx_tgt == nullptr) {
+                    throw std::runtime_error("multi-ASR scheduler did not create a decoder context");
+                }
+                SRV_INF("%s", "initialized internal SMT multi-ASR scheduler (serial encoder + continuous-batch decoder)\n");
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to initialize SMT multi-ASR scheduler: %s\n", e.what());
+                smt_asr_service.reset();
+                return false;
+            }
+        }
+#endif
+
+        if (ctx_tgt == nullptr) {
+            SRV_ERR("%s", "failed to create llama context\n");
+            return false;
+        }
+        n_ctx = llama_n_ctx(ctx_tgt);
 
         if (has_spec) {
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
@@ -1496,7 +1590,11 @@ private:
             load_progress_callback(1.0f, &load_progress_spec);
         }
 
-        if (has_mmproj) {
+        if (has_mmproj || (has_smt_media && !use_multi_asr)) {
+            if (callback_state) {
+                callback_state(SERVER_STATE_LOADING, {{"stage", has_mmproj ? "mmproj_model" : "media_model"}});
+            }
+
             if (!is_resume) {
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
             }
@@ -1518,12 +1616,19 @@ private:
                 }
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
-            if (mctx == nullptr) {
-                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+            try {
+                media_init = server_media_context::init(ctx_tgt, model_tgt, vocab, params_base, mparams, std::move(media_worker_init));
+            } catch (const std::exception & e) {
+                SRV_ERR("failed to load media backend: %s\n", e.what());
                 return false;
             }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            media = media_init.get();
+            mctx = media != nullptr ? media->mtmd() : nullptr;
+            if (media == nullptr) {
+                SRV_ERR("%s", "media backend was requested but no backend was initialized\n");
+                return false;
+            }
+            SRV_INF("loaded media backend '%s'\n", media->backend_name());
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -1542,6 +1647,13 @@ private:
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
+        if (media) {
+            mtmd_cap.vision = media->supports_vision();
+            mtmd_cap.audio = media->supports_audio();
+        }
+#if defined(LLAMA_SERVER_SMT_MTMD)
+        mtmd_cap.audio = mtmd_cap.audio || smt_asr_service != nullptr;
+#endif
         // the helper only knows about the built-in video decoder
         mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
 
@@ -1705,8 +1817,9 @@ private:
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
+            slot.media                  = media;
             slot.mctx                   = mctx;
-            slot.prompt.tokens.has_mtmd = mctx != nullptr;
+            slot.prompt.tokens.has_mtmd = media != nullptr && media->supports_prompt_embeddings();
 
             if (has_cap_tts()) {
                 slot.tts.ctx.init(ctx_tgt, mctx);
@@ -2907,8 +3020,8 @@ private:
     bool tokenize_cli_input(server_task & task) {
         try {
             auto & prompt = task.cli_prompt;
-            if (mctx != nullptr) {
-                task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files, init_opt);
+            if (media != nullptr && media->supports_prompt_embeddings()) {
+                task.tokens = media->process_prompt(prompt, task.cli_files, init_opt);
             } else {
                 task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true, init_opt)[0]);
             }
@@ -4091,9 +4204,9 @@ private:
                     return;
                 }
 
-                if (mctx) {
+                if (media != nullptr && media->supports_prompt_embeddings()) {
                     // we should never reach this because params_base.ctx_shift is automatically disabled if mmproj is loaded
-                    // we don't support ctx_shift because an image chunk may contains multiple tokens
+                    // we don't support ctx_shift because a media chunk may contains multiple tokens
                     GGML_ABORT("not supported by multimodal");
                 }
 
@@ -4479,7 +4592,7 @@ private:
                                     size_t head_c = n_past; // cache
                                     size_t head_p = n_past; // current prompt
 
-                                    if (mctx) {
+                                    if (media != nullptr && media->supports_prompt_embeddings()) {
                                         // we should never reach this
                                         GGML_ABORT("not supported by multimodal");
                                     }
@@ -4746,7 +4859,7 @@ private:
                             break;
                         }
 
-                        // process the mtmd chunk
+                        // process the media span
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
                         metrics_pre_decode();
@@ -4759,8 +4872,8 @@ private:
                         });
 
                         if (res != 0) {
-                            SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
-                            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                            SLT_ERR(slot, "failed to process media, res = %d\n", res);
+                            send_error(slot, "failed to process media", ERROR_TYPE_SERVER);
                             slot.release();
                             return; // the slot is done, skip it entirely
                         }
@@ -4769,11 +4882,16 @@ private:
                         slot.stats.n_prompt_processed += n_tokens_out;
                         slot.stats.update_prompt_last();
 
-                        // add the mtmd chunk to cache
+                        // add the media chunk to cache
                         {
                             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
-                            // the chunk is already in the KV cache at this point, so we don't need to keep its data around
-                            slot.prompt.tokens.push_back_placeholder(chunk.get());
+                            if (chunk->is_mtmd()) {
+                                // the chunk is already in the KV cache at this point, so we don't need to keep its data around
+                                slot.prompt.tokens.push_back_placeholder(chunk->mtmd.get());
+                            } else {
+                                // SMT media embedding chunk: keep the full copy
+                                slot.prompt.tokens.push_back(*chunk);
+                            }
                         }
 
                         has_mtmd = true;
@@ -4958,18 +5076,27 @@ private:
 
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
 
-            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+            if (chunk->is_embd()) {
+                // SMT media chunks are decoded via process_mtmd_chunk(), not as batch embeddings
+                SLT_ERR(slot, "%s", "SMT media chunks are not supported in mixed batches\n");
+                batch.truncate(n_tokens_prev);
+                send_error(slot, "SMT media chunks are not supported in mixed batches", ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+
+            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk->mtmd.get()) : nullptr;
             if (!embd) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
-                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk->mtmd.get()) : nullptr;
             }
 
             const int32_t n_batch_before = batch.size();
-            if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+            if (!embd || !add_mtmd_chunk(slot, chunk->mtmd.get(), embd, batch)) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
                 batch.truncate(n_tokens_prev);
@@ -4984,7 +5111,7 @@ private:
                 }
             }
 
-            slot.prompt.tokens.push_back_placeholder(chunk.get());
+            slot.prompt.tokens.push_back_placeholder(chunk->mtmd.get());
         }
 
         return true;
@@ -5644,6 +5771,10 @@ server_context_meta server_context::get_meta() const {
 
     const char * ftype_name = llama_ftype_name(llama_model_ftype(impl->model_tgt));
 
+    bool has_mtmd = impl->media != nullptr && impl->media->supports_prompt_embeddings();
+#if defined(LLAMA_SERVER_SMT_MTMD)
+    has_mtmd = has_mtmd || impl->smt_asr_service != nullptr;
+#endif
     std::vector<std::string> tts_voices;
     if (impl->mctx) {
         for (int32_t i = 0; i < mtmd_gen_audio_get_info(impl->mctx).n_voices; i++) {
@@ -5658,7 +5789,7 @@ server_context_meta server_context::get_meta() const {
         /* model_tags              */ impl->model_tags,
         /* model_path              */ impl->params_base.model.path,
         /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
-        /* has_mtmd                */ impl->mctx != nullptr,
+        /* has_mtmd                */ has_mtmd,
         /* has_inp_image           */ impl->chat_params.allow_image,
         /* has_inp_audio           */ impl->chat_params.allow_audio,
         /* has_inp_video           */ impl->chat_params.allow_video,
@@ -5760,6 +5891,49 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     int32_t sse_ping_interval = params.sse_ping_interval;
 
     try {
+#if defined(LLAMA_SERVER_SMT_MTMD)
+        // Audio-only Qwen3-ASR requests are owned by the ASR scheduler. The
+        // generic server slot path is intentionally bypassed: it knows how to
+        // batch text tokens, but must not interleave audio embedding prefill
+        // with another request's decoder batch.
+        if (ctx_server.smt_asr_service != nullptr && !files.empty()) {
+            const std::string prompt_text = data.contains("prompt") && data.at("prompt").is_string()
+                    ? data.at("prompt").get<std::string>() : std::string();
+            multi_asr_request result;
+            const int32_t n_predict = json_value(data, "max_tokens", params.n_predict > 0 ? params.n_predict : 256);
+            result.temperature = json_value(data, "temperature", 0.0f);
+            if (!ctx_server.smt_asr_service->submit(files.front(), prompt_text, n_predict, result)) {
+                res->error(format_error_response(result.error.empty() ? "ASR request failed" : result.error,
+                                                 ERROR_TYPE_SERVER));
+                return res;
+            }
+            const json choice = {
+                {"index", 0},
+                {"message", {{"role", "assistant"}, {"content", result.text}}},
+                {"finish_reason", "stop"},
+            };
+            res->ok({
+                {"id", completion_id},
+                {"object", "chat.completion"},
+                {"created", std::time(nullptr)},
+                {"model", meta->model_name},
+                {"choices", json::array({choice})},
+                {"usage", {{"prompt_tokens", result.timings.n_audio_tokens},
+                            {"completion_tokens", result.timings.n_out_tokens},
+                            {"total_tokens", result.timings.n_audio_tokens + result.timings.n_out_tokens}}},
+                {"multi_asr_timings", {
+                    {"queue_ms", result.timings.queue_ms},
+                    {"encode_ms", result.timings.encode_ms},
+                    {"prefill_ms", result.timings.prefill_ms},
+                    {"decode_ms", result.timings.decode_ms},
+                    {"total_ms", result.timings.total_ms},
+                    {"n_audio_tokens", result.timings.n_audio_tokens},
+                    {"n_out_tokens", result.timings.n_out_tokens},
+                }},
+            });
+            return res;
+        }
+#endif
         std::vector<server_task> tasks;
 
         const auto & prompt = data.at("prompt");
@@ -5779,7 +5953,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (chat_session.has_template()) {
+        if (res_type != TASK_RESPONSE_TYPE_NONE &&
+                ctx_server.media != nullptr &&
+                ctx_server.media->supports_prompt_embeddings()) {
+            if (chat_session.has_template()) {
+                inputs.push_back(ctx_server.media->process_chat_prompt(ctx_server.vocab, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+            } else {
+                inputs.push_back(ctx_server.media->process_prompt(prompt.get<std::string>(), files, ctx_server.init_opt));
+            }
+        } else if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
