@@ -3661,6 +3661,19 @@ static inline void rvv_gdn_update_f32(float * state, const float * k, float delt
 // faster (Qwen3.6 pp512 GDN ms/token: chunk 8 1.23, 16 1.29, 32 1.53, 64 1.98, 128 2.74; recurrence 2.56).
 // KLD vs the recurrence is 0.004-0.005 for all chunk sizes (rounding-level for this MoE model).
 constexpr int64_t GDN_CHUNK_SIZE    = 16;
+
+// The most tokens the fused single pass takes: every count below the chunked form's, as a
+// speculative check's 5 to 15 tokens took the two-pass loop at twice the time a token (8 tokens
+// 36 ms a graph, 4 tokens 8.9, K3). A measurement build reads GGML_SPACEMIT_GDN_FUSED_TOKENS
+// (4: the old cut) to compare.
+static int64_t gdn_fused_tokens() {
+#ifdef GGML_BUILD_MEASURE
+    const char * e = getenv("GGML_SPACEMIT_GDN_FUSED_TOKENS");
+    return e != nullptr ? atoll(e) : GDN_CHUNK_SIZE - 1;
+#else
+    return GDN_CHUNK_SIZE - 1;
+#endif
+}
 // 128 bytes is a suitable alignment size for the TCM state buffer.
 constexpr size_t  GDN_TCM_ALIGNMENT = 128;
 
@@ -4029,7 +4042,8 @@ static void forward_gated_delta_net_heads(const ggml_compute_params * params, gg
     const bool chunked = !transposed && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4();
     const gdn_chunk_args chunk_args = { src_q, src_k, src_v, src_g, src_beta, S_v, H, n_tokens, scale };
     // Decode and short tails: a single pass over the state per token.
-    const bool fused    = n_tokens <= 4 && S_v <= (int64_t) __riscv_vsetvlmax_e32m8();
+    const bool fused    = !transposed && !chunked && n_tokens <= gdn_fused_tokens() &&
+                       S_v <= (int64_t) __riscv_vsetvlmax_e32m8();
     const bool two_pass = !fused && !transposed && !chunked;
     std::vector<float> scratch(two_pass ? (size_t) (3 * S_v) : kda ? (size_t) S_v : 0);
     float * decay   = scratch.data();
