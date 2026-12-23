@@ -597,13 +597,15 @@ struct ggml_state {
 static struct ggml_state g_state = {0};
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
-// SpaceMIT's spert runs each graph on its own workers, the AI cores; GGML_SPACEMIT_SPERT=0 runs
-// it on ggml's threadpool instead. Read once, before the first threadpool.
+// Graphs run on ggml's threadpool, bound to the AI cores; GGML_SPACEMIT_SPERT=1 runs each on
+// SpaceMIT's spert workers instead, its fork's default. The threadpool is the default: on the
+// K3 it generates 13 % faster (tg32 5.72 against 5.04) and prefills alike. Read once, before
+// the first threadpool.
 static bool ggml_cpu_spert_on(void) {
     static int on = -1;
     if (on < 0) {
         const char * e = getenv("GGML_SPACEMIT_SPERT");
-        on = e == NULL || atoi(e) != 0;
+        on = e != NULL && atoi(e) != 0;
     }
     return on;
 }

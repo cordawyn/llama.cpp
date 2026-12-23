@@ -87,7 +87,7 @@ struct TLSContext {
 thread_local TLSContext tls_context;
 
 // The calling thread's TCM block: spert's shared buffer inside one of its tiles, else the block
-// a threadpool thread took (GGML_SPACEMIT_SPERT=0).
+// a threadpool thread took (the default, without GGML_SPACEMIT_SPERT=1).
 static void * tcm_block(long * size) {
     if (spacemit_spert_in_tile()) {
         return spacemit_spert_shared_buffer(size);
@@ -2409,7 +2409,7 @@ static int bind_ai_thread() {
     return 0;
 }
 
-// GGML_SPACEMIT_SPERT=0: the threadpool's threads bind to the AI cores and take their TCM blocks
+// Without GGML_SPACEMIT_SPERT=1: the threadpool's threads bind to the AI cores and take their TCM blocks
 void ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(int thread_n) {
     int cpu_id = sched_getcpu();
     if (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
