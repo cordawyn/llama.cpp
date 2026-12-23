@@ -598,9 +598,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
         const bool   panels     = panels_env != nullptr && atoi(panels_env) != 0;
         const bool panel_fits = tcm_buffer != nullptr && per_nb_cols_wsize <= tcm_buffer_size;
         // GGML_SPACEMIT_GEMV_DIRECT=1: one token reads each thread's columns straight from the
-        // weights, without copying 32-column panels into the TCM first (read each call, for tests)
+        // weights, without copying 32-column panels into the TCM first (read each call, for tests).
+        // Measurement only: without GGML_BUILD_MEASURE the panels always win and the read is gone.
+#ifdef GGML_BUILD_MEASURE
         const char * direct_env = getenv("GGML_SPACEMIT_GEMV_DIRECT");
         const bool   direct     = gemm_m == 1 && direct_env != nullptr && atoi(direct_env) != 0;
+#else
+        constexpr bool direct = false;
+#endif
 
         if (gemm_n_stride == gemm_n && tcm_buffer != nullptr && per_mb_rows_wsize <= tcm_buffer_size &&
             !(panels && panel_fits) && !direct) {

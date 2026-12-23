@@ -9179,6 +9179,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     }
 }
 
+#ifndef GGML_BUILD_MEASURE  // the measurement code (ggml/CMakeLists.txt): out of this build
+struct ggml_fa_tile_stats {
+    static constexpr bool on() { return false; }
+
+    static void add(int64_t, bool, uint64_t, uint64_t, uint64_t, uint64_t) {}
+};
+#else
 // GGML_FA_TILE_STATS=1: the tiled path counts, per KV length in steps of 2048, the tiles it
 // skips (masked whole) and, in the tiles it computes, the cells the mask leaves live and the
 // columns (KV cells) live for any of the tile's queries, which a kernel gathering a query
@@ -9235,6 +9242,7 @@ struct ggml_fa_tile_stats {
         }
     }
 };
+#endif  // GGML_BUILD_MEASURE
 
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
@@ -9668,7 +9676,12 @@ static void ggml_flash_attn_ext_reduce_partials(
 // row and head against the generic path's 90); GGML_RV_FA_DECODE=0 leaves it to the generic path.
 static int ggml_fa_rvv_decode_mode() {
     const char * e = getenv("GGML_RV_FA_DECODE");
+#ifdef GGML_BUILD_MEASURE
     return e != nullptr ? atoi(e) : 2;
+#else
+    // Mode 1's scoring is measurement-only and is not in this build; 0 still turns the path off.
+    return e != nullptr && atoi(e) == 0 ? 0 : 2;
+#endif
 }
 
 // Each thread takes a share of the KV columns (the mask's, or the row list's), for every query
@@ -9784,7 +9797,9 @@ static void ggml_compute_forward_flash_attn_ext_rvv_decode(
                     s1 = __riscv_vle32_v_f32m2(SC[1], t);
                     s2 = __riscv_vle32_v_f32m2(SC[2], t);
                     s3 = __riscv_vle32_v_f32m2(SC[3], t);
-                } else {
+                }
+#ifdef GGML_BUILD_MEASURE  // GGML_RV_FA_DECODE=1: scoring by indexed loads, for the comparison
+                else {
                     const vuint32m2_t vk = __riscv_vle32_v_u32m2(koff, t);
                     s0 = __riscv_vfmv_v_f_f32m2(0.0f, t);
                     s1 = s0, s2 = s0, s3 = s0;
@@ -9798,6 +9813,7 @@ static void ggml_compute_forward_flash_attn_ext_rvv_decode(
                         s3 = __riscv_vfmacc_vf_f32m2(s3, qh[3][d], kf, t);
                     }
                 }
+#endif  // GGML_BUILD_MEASURE
                 // the tile's softmax, online across tiles
                 const vfloat32m2_t mvv  = __riscv_vle32_v_f32m2(mval, t);
                 const vfloat32m1_t ninf = __riscv_vfmv_v_f_f32m1(-INFINITY, 1);

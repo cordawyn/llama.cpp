@@ -235,6 +235,7 @@ option(GGML_WEBGPU_DEBUG                    "ggml: enable WebGPU debug output"  
 option(GGML_WEBGPU_CPU_PROFILE              "ggml: enable WebGPU profiling (CPU)"             OFF)
 option(GGML_WEBGPU_GPU_PROFILE              "ggml: enable WebGPU profiling (GPU)"             OFF)
 option(GGML_BUILD_PROFILE                   "ggml: enable ggml trace profiler (GGML_TRACE=1)" OFF)
+option(GGML_BUILD_MEASURE                   "ggml: build the measurement code (GGML_OP_TIMES, GGML_OP_SHAPES, GGML_FA_TILE_STATS and the paths only a benchmark selects)" OFF)
 option(GGML_WEBGPU_JSPI                     "ggml: use JSPI for WebGPU"                       ON)
 option(GGML_ZDNN                            "ggml: use zDNN"                                  OFF)
 option(GGML_VIRTGPU                         "ggml: use the VirtGPU/Virglrenderer API Remoting frontend"     OFF)

@@ -2152,6 +2152,12 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+#ifndef GGML_BUILD_MEASURE  // the measurement code: see ggml_op_times_run below
+static inline void ggml_op_shapes_print(const struct ggml_compute_params * params, const struct ggml_tensor * t) {
+    (void) params;
+    (void) t;
+}
+#else
 // GGML_OP_SHAPES=<op>[,<op>...] (e.g. SSM_CONV,CONCAT): thread 0 prints the first 6 nodes of each
 // named op, with the type, sizes, strides and view offset of the node and its sources, so that a
 // benchmark can be given the graph's own tensors.
@@ -2193,6 +2199,7 @@ static void ggml_op_shapes_print(const struct ggml_compute_params * params, cons
                 u->nb[1], u->nb[2], u->nb[3], u->view_offs, u->view_src ? " (view)" : "");
     }
 }
+#endif  // GGML_BUILD_MEASURE
 
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
@@ -3862,6 +3869,12 @@ static void ggml_graph_compute_spert_kernel(int ith, int nth, void * user_data) 
 }
 #endif
 
+// ---- the measurement code: built only with -DGGML_BUILD_MEASURE=ON (ggml/CMakeLists.txt).
+// Without it the hooks below are empty inlines and nothing of this is in the binary; the
+// environment variables it reads do nothing, which ggml_measure_warn_ignored() says once.
+
+#ifdef GGML_BUILD_MEASURE
+
 // GGML_OP_TIMES=1 times each op of the CPU graphs and prints a table at exit.
 // Graphs that decode one token are kept apart from the rest.
 // wall: thread 0's time from the previous barrier to this op's barrier.
@@ -4115,6 +4128,114 @@ static void ggml_op_times_init(void) {
     }
 }
 
+// What one graph-compute call of one thread is timing. The graph loop calls the four hooks
+// below unconditionally; with the measurement code out, they are empty.
+struct ggml_op_times_run {
+    bool     any;      // GGML_OP_TIMES is on
+    bool     on;       // and this graph counts: a kind's first graph is left out
+    bool     flt;      // and major page faults are counted a node
+    int      cls;      // the graph's kind
+    uint64_t start, prev, flt_start, flt_prev, t0, t1;
+};
+
+static void ggml_op_times_graph_begin(struct ggml_op_times_run * r, const struct ggml_cgraph * cgraph, int ith) {
+    r->any   = ggml_op_times_on;
+    r->cls   = r->any ? ggml_op_times_class(cgraph) : 0;
+    r->on    = r->any && ggml_op_times_seen[r->cls] > 0;
+    r->start = r->any ? ggml_time_us() : 0;
+    r->prev  = r->start;
+    r->flt   = r->on && ggml_op_times_faults && ith == 0;
+    r->flt_start = r->any && ith == 0 ? ggml_op_times_majflt() : 0;
+    r->flt_prev  = r->flt_start;
+    r->t0 = r->t1 = 0;
+}
+
+static void ggml_op_times_node_begin(struct ggml_op_times_run * r) {
+    r->t0 = r->on ? ggml_time_us() : 0;
+}
+
+// after the op, before the barrier
+static void ggml_op_times_node_computed(struct ggml_op_times_run * r) {
+    r->t1 = r->on ? ggml_time_us() : 0;
+}
+
+// after the barrier
+static void ggml_op_times_node_end(struct ggml_op_times_run * r, const struct ggml_tensor * node, int ith) {
+    if (!r->on) {
+        return;
+    }
+    if (ith == 0) {
+        ggml_op_times_barrier_us[r->cls] += ggml_time_us() - r->t1;
+    }
+    const int key = ggml_op_times_key(node);
+    atomic_fetch_add(&ggml_op_times_busy[r->cls][key], r->t1 - r->t0);
+    if (ith == 0) {
+        const uint64_t t   = ggml_time_us();
+        const uint64_t flt = r->flt ? ggml_op_times_majflt() : 0;
+        ggml_op_times_wall[r->cls][key] += t - r->prev;
+        ggml_op_times_calls[r->cls][key]++;
+        ggml_op_times_weight_add(r->cls, node, t - r->prev, flt - r->flt_prev);
+        ggml_op_times_node_add(r->cls, node, t - r->prev, flt - r->flt_prev);
+        r->prev     = t;
+        r->flt_prev = flt;
+    }
+}
+
+static void ggml_op_times_graph_end(struct ggml_op_times_run * r, int ith, int nth) {
+    if (!r->any || ith != 0) {
+        return;
+    }
+    const uint64_t us  = ggml_time_us() - r->start;
+    const uint64_t flt = ggml_op_times_majflt() - r->flt_start;
+    if (ggml_op_times_seen[r->cls]++ == 0) {
+        ggml_op_times_first_us[r->cls]  = us;
+        ggml_op_times_first_flt[r->cls] = flt;
+    } else {
+        ggml_op_times_graphs[r->cls]++;
+        ggml_op_times_graph_us[r->cls] += us;
+        ggml_op_times_graph_flt[r->cls] += flt;
+        ggml_op_times_flt_graphs[r->cls] += flt > 0;
+        ggml_op_times_flt_max[r->cls] = MAX(ggml_op_times_flt_max[r->cls], flt);
+    }
+    ggml_op_times_nth = nth;
+}
+
+static void ggml_measure_warn_ignored(void) {}
+
+#else  // GGML_BUILD_MEASURE
+
+struct ggml_op_times_run { char unused; };
+
+static inline void ggml_op_times_init(void) {}
+static inline void ggml_op_times_graph_begin(struct ggml_op_times_run * r, const struct ggml_cgraph * cgraph, int ith) {
+    (void) r; (void) cgraph; (void) ith;
+}
+static inline void ggml_op_times_node_begin(struct ggml_op_times_run * r) { (void) r; }
+static inline void ggml_op_times_node_computed(struct ggml_op_times_run * r) { (void) r; }
+static inline void ggml_op_times_node_end(struct ggml_op_times_run * r, const struct ggml_tensor * node, int ith) {
+    (void) r; (void) node; (void) ith;
+}
+static inline void ggml_op_times_graph_end(struct ggml_op_times_run * r, int ith, int nth) {
+    (void) r; (void) ith; (void) nth;
+}
+
+// Says once that this binary ignores the measurement variables, so that a benchmark setting
+// one is not read as "the two paths are the same". Called from ggml_cpu_init.
+static void ggml_measure_warn_ignored(void) {
+    static const char * const vars[] = { "GGML_OP_TIMES",  "GGML_OP_SHAPES",           "GGML_FA_TILE_STATS",
+                                         "GGML_RV_FA_DECODE", "GGML_SPACEMIT_GEMV_DIRECT" };
+    for (size_t i = 0; i < sizeof(vars)/sizeof(vars[0]); i++) {
+        if (getenv(vars[i]) != NULL) {
+            fprintf(stderr,
+                    "ggml: %s is set but this build has no measurement code; "
+                    "build with -DGGML_BUILD_MEASURE=ON (MEASURE=1 tools/build-llama)\n",
+                    vars[i]);
+        }
+    }
+}
+
+#endif  // GGML_BUILD_MEASURE
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -4144,19 +4265,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
-    const bool op_times_any = ggml_op_times_on;
-    const int  op_times_cls = op_times_any ? ggml_op_times_class(cgraph) : 0;
-    // the tables leave out each kind's first graph
-    const bool op_times = op_times_any && ggml_op_times_seen[op_times_cls] > 0;
-    const uint64_t op_times_start = op_times_any ? ggml_time_us() : 0;
-    uint64_t op_times_prev = op_times_start;
-    const bool op_times_flt = op_times && ggml_op_times_faults && state->ith == 0;
-    const uint64_t op_times_flt_start = op_times_any && state->ith == 0 ? ggml_op_times_majflt() : 0;
-    uint64_t op_times_flt_prev = op_times_flt_start;
+    struct ggml_op_times_run op_times_run;
+    ggml_op_times_graph_begin(&op_times_run, cgraph, state->ith);
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
-        const uint64_t op_times_t0 = op_times ? ggml_time_us() : 0;
+        ggml_op_times_node_begin(&op_times_run);
 
         if (ggml_op_is_empty(node->op)) {
             // skip NOPs
@@ -4193,46 +4307,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
-        const uint64_t op_times_t1 = op_times ? ggml_time_us() : 0;
+        ggml_op_times_node_computed(&op_times_run);
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
-        if (op_times && state->ith == 0) {
-            ggml_op_times_barrier_us[op_times_cls] += ggml_time_us() - op_times_t1;
-        }
-
-        if (op_times) {
-            const int key = ggml_op_times_key(node);
-            atomic_fetch_add(&ggml_op_times_busy[op_times_cls][key], op_times_t1 - op_times_t0);
-            if (state->ith == 0) {
-                const uint64_t t = ggml_time_us();
-                const uint64_t flt = op_times_flt ? ggml_op_times_majflt() : 0;
-                ggml_op_times_wall[op_times_cls][key] += t - op_times_prev;
-                ggml_op_times_calls[op_times_cls][key]++;
-                ggml_op_times_weight_add(op_times_cls, node, t - op_times_prev, flt - op_times_flt_prev);
-                ggml_op_times_node_add(op_times_cls, node, t - op_times_prev, flt - op_times_flt_prev);
-                op_times_prev = t;
-                op_times_flt_prev = flt;
-            }
-        }
+        ggml_op_times_node_end(&op_times_run, node, state->ith);
     }
 
-    if (op_times_any && state->ith == 0) {
-        const uint64_t us  = ggml_time_us() - op_times_start;
-        const uint64_t flt = ggml_op_times_majflt() - op_times_flt_start;
-        if (ggml_op_times_seen[op_times_cls]++ == 0) {
-            ggml_op_times_first_us[op_times_cls]  = us;
-            ggml_op_times_first_flt[op_times_cls] = flt;
-        } else {
-            ggml_op_times_graphs[op_times_cls]++;
-            ggml_op_times_graph_us[op_times_cls] += us;
-            ggml_op_times_graph_flt[op_times_cls] += flt;
-            ggml_op_times_flt_graphs[op_times_cls] += flt > 0;
-            ggml_op_times_flt_max[op_times_cls] = MAX(ggml_op_times_flt_max[op_times_cls], flt);
-        }
-        ggml_op_times_nth = params.nth;
-    }
+    ggml_op_times_graph_end(&op_times_run, state->ith, params.nth);
 
 #ifdef GGML_USE_OPENMP
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
@@ -5012,6 +5095,7 @@ void ggml_cpu_init(void) {
 
     if (is_first_call) {
         ggml_op_times_init();
+        ggml_measure_warn_ignored();
 
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
