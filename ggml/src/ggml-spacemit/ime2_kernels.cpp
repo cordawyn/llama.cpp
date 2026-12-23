@@ -1915,11 +1915,12 @@ void gemm_kernel_i8i4_m1(const uint8_t * quant_a_ptr,
                 "vpack.vv     v16, v24, v26, 2        \n\t"
 
                 "vsetvli      t0, x0, e16, mf2        \n\t"
-                "vmul.vx      v26, v28, t2            \n\t"  // asum*zp i16*i16
+                "vwmul.vx     v24, v28, t2            \n\t"  // asum*zp i16*i16 -> i32
                 "vfwcvt.f.f.v v22, v30                \n\t"  // b_scale fp16 -> fp32
-                "vfcvt.f.x.v  v18, v26                \n\t"  // zp i16 -> fp16
-                "vsetvli      t0, x0, e16, m1         \n\t"
-                "vfwadd.vv    v20, v18, v16           \n\t"
+                "vfwcvt.f.f.v v20, v16                \n\t"  // mac result fp16 -> fp32
+                "vsetvli      t0, x0, e32, m1         \n\t"
+                "vfcvt.f.x.v  v24, v24                \n\t"  // asum*zp, exact
+                "vfmacc.vf    v20, %[ZQ], v24         \n\t"  // zp is 4.4 fixed point: + asum*zp/16
 
                 "vsetvli      t0, x0, e32, m1         \n\t"
                 // mac result * b_scale; f32*f32->f32
@@ -1942,7 +1943,8 @@ void gemm_kernel_i8i4_m1(const uint8_t * quant_a_ptr,
                 "_FUNC_END%=:                         \n\t"
 
                 :
-                : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
+                : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr),
+                  [ZQ] "f"(1.0f / 16)
                 : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #endif
         }
@@ -2504,6 +2506,8 @@ void gemm_kernel_i8i4_m4(const uint8_t * quant_a_ptr,
                 "vle16.v        v12, (%[B])     \n\t"
                 "addi           %[B], %[B], 64  \n\t"
                 "vfwcvt.f.f.v   v14, v12        \n\t"
+                "vsetvli        t0, x0, e32, m1 \n\t"
+                "vfmul.vf       v14, v14, %[ZQ] \n\t"  // zp is 4.4 fixed point: the sums are 16 times
 
                 // load zp
                 "vsetvli        t0, x0, e8, mf4 \n\t"
@@ -2561,6 +2565,10 @@ void gemm_kernel_i8i4_m4(const uint8_t * quant_a_ptr,
                 "vwmul.vx       v6, v10, s4     \n\t"
 
                 "vsetvli        t0, x0, e32, m1 \n\t"
+                "vsll.vi        v16, v16, 4     \n\t"
+                "vsll.vi        v17, v17, 4     \n\t"
+                "vsll.vi        v18, v18, 4     \n\t"
+                "vsll.vi        v19, v19, 4     \n\t"
                 "vadd.vv        v16, v16, v0    \n\t"
                 "vadd.vv        v17, v17, v2    \n\t"
                 "vadd.vv        v18, v18, v4    \n\t"
@@ -2595,7 +2603,7 @@ void gemm_kernel_i8i4_m4(const uint8_t * quant_a_ptr,
                 "vse32.v        v30, (t3)       \n\t"
                 "vse32.v        v31, (t2)       \n\t"
                 : [A] "+r"(a_data), [B] "+r"(b_data)
-                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks)
+                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks), [ZQ] "f"(1.0f / 16)
                 : "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
                   "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
                   "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3", "s1", "s2", "s3", "s4");
@@ -3129,6 +3137,7 @@ void gemm_kernel_i8i4_hpzp_al_m4(const uint8_t * quant_a_ptr,
     const size_t   b_tile_stride = k_blks * b_superblk_stride;
     const _Float16 hp_scale_16   = (_Float16) 16.0f;
     const _Float16 hp_scale_0125 = (_Float16) 0.125f;
+    const _Float16 zp_q = (_Float16) 0.0625f;  // the zero points are 4.4 fixed point
 
     for (size_t ni = 0; ni + NB_COLS <= count_n; ni += NB_COLS) {
         const uint8_t * b_tile = quant_b_data + (ni / NB_COLS) * b_tile_stride;
@@ -3163,6 +3172,7 @@ void gemm_kernel_i8i4_hpzp_al_m4(const uint8_t * quant_a_ptr,
             "vle8.v         v8, (s6)                  \n\t"
             "vfwcvt.f.xu.v  v10, v8                   \n\t"
             "vsetvli        t0, x0, e16, mf2          \n\t"
+            "vfmul.vf       v10, v10, %[ZQ]           \n\t"  // zp is 4.4 fixed point
             "vfmul.vf       v16, v12, fa0             \n\t"
             "flh            ft1, 0(t2)                \n\t"
             "flh            ft2, 16(t2)               \n\t"
@@ -3250,7 +3260,7 @@ void gemm_kernel_i8i4_hpzp_al_m4(const uint8_t * quant_a_ptr,
             "vse32.v        v31, (t2)                 \n\t"
             :
             : [A] "r"(quant_a_ptr), [B] "r"(b_tile), [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks),
-              [HP16] "f"(hp_scale_16), [HP0125] "f"(hp_scale_0125), [A_SCALE_OFF] "i"(a_scale_off),
+              [HP16] "f"(hp_scale_16), [HP0125] "f"(hp_scale_0125), [ZQ] "f"(zp_q), [A_SCALE_OFF] "i"(a_scale_off),
               [A_SUM_OFF] "i"(a_sum_off), [A_SCALE_AVG_ABS] "i"(a_scale_avg_abs_off),
               [A_SCALE_AVG_OFF] "i"(a_scale_avg_off), [B_SUPERBLK_DATA_STRIDE] "i"(b_superblk_data_stride),
               [B_SCALE_BYTES] "i"(b_scale_bytes), [B_SUBBLK_STRIDE] "i"(b_subblk_stride),
@@ -3295,6 +3305,7 @@ void gemm_kernel_i8i4_hpzp_m1(const uint8_t * quant_a_ptr,
 
     const size_t   b_tile_stride   = k_blks * b_superblk_stride;
     const _Float16 hp_scale_0125   = (_Float16) 0.125f;
+    const _Float16 zp_q = (_Float16) 0.0625f;  // the zero points are 4.4 fixed point
 
     for (size_t ni = 0; ni < count_n; ni += 32) {
         uint8_t * b_data = (uint8_t *) quant_b_data + (ni / NB_COLS) * b_tile_stride;
@@ -3345,6 +3356,7 @@ void gemm_kernel_i8i4_hpzp_m1(const uint8_t * quant_a_ptr,
             "addi           s6, s6, %[B_ZP_SUBBLK_STRIDE] \n\t"
             "vfwcvt.f.xu.v  v12, v10                \n\t"
             "vsetvli        t0, x0, e16, mf2        \n\t"
+            "vfmul.vf       v12, v12, %[ZQ]         \n\t"  // zp is 4.4 fixed point
             "vfmul.vv       v12, v12, v8            \n\t"
             "vfmul.vf       v12, v12, fa1           \n\t"
             "vfwmacc.vf     v31, ft2, v12           \n\t"
@@ -3387,7 +3399,7 @@ void gemm_kernel_i8i4_hpzp_m1(const uint8_t * quant_a_ptr,
             "vsetvli        t0, x0, e32, m1         \n\t"
             "vse32.v        v31, (%[DST])           \n\t"
             : [A] "+r"(a_data), [B] "+r"(b_data)
-            : [DST] "r"(dst_c), [BK] "r"(k_blks), [HP0125] "f"(hp_scale_0125),
+            : [DST] "r"(dst_c), [BK] "r"(k_blks), [HP0125] "f"(hp_scale_0125), [ZQ] "f"(zp_q),
               [A_SUM_OFF] "i"(a_sum_off), [A_SCALE_AVG_OFF] "i"(a_scale_avg_off), [A_ROW_TAIL] "i"(a_row_blk_stride - a_scale_avg_off),
               [B_SUPERBLK_DATA_STRIDE] "i"(b_superblk_data_stride), [B_SCALE_BYTES] "i"(b_scale_bytes),
               [B_PAYLOAD] "i"(b_subblk_payload), [B_ZP_SUBBLK_STRIDE] "i"(b_zp_subblk_stride),
@@ -3464,6 +3476,7 @@ static void gemm_q4k_m4(const uint8_t * quant_a_ptr,
     const size_t   b_tile_stride = k_blks * b_superblk_stride;
     const _Float16 hp_scale_16   = (_Float16) 16.0f;
     const _Float16 hp_scale_0125 = (_Float16) 0.125f;
+    const _Float16 zp_q = (_Float16) 0.0625f;  // the zero points are 4.4 fixed point
 
     for (size_t ni = 0; ni + NB_COLS <= count_n; ni += NB_COLS) {
         const uint8_t * b_tile = quant_b_data + (ni / NB_COLS) * b_tile_stride;
@@ -3505,6 +3518,10 @@ static void gemm_q4k_m4(const uint8_t * quant_a_ptr,
             "vfwcvt.f.xu.v  v6, v2                           \n\t"
             "vfwcvt.f.xu.v  v7, v3                           \n\t"
             "vsetvli        t0, x0, e16, mf2                 \n\t"
+            "vfmul.vf       v4, v4, %[ZQ]                    \n\t"  // zp is 4.4 fixed point
+            "vfmul.vf       v5, v5, %[ZQ]                    \n\t"
+            "vfmul.vf       v6, v6, %[ZQ]                    \n\t"
+            "vfmul.vf       v7, v7, %[ZQ]                    \n\t"
             "flh            fa4, 0(t3)                       \n\t"
             "vle16.v        v8, (s5)                         \n\t"
             "addi           s5, s5, %[B_SUBBLK_STRIDE]       \n\t"
@@ -3665,7 +3682,7 @@ static void gemm_q4k_m4(const uint8_t * quant_a_ptr,
             "vse32.v        v31, (t2)                        \n\t"
             :
             : [A] "r"(quant_a_ptr), [B] "r"(b_tile), [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks),
-              [HP16] "f"(hp_scale_16), [HP0125] "f"(hp_scale_0125), [A_SCALE_OFF] "i"(a_scale_off),
+              [HP16] "f"(hp_scale_16), [HP0125] "f"(hp_scale_0125), [ZQ] "f"(zp_q), [A_SCALE_OFF] "i"(a_scale_off),
               [A_SUM_OFF] "i"(a_sum_off), [A_SCALE_AVG_ABS] "i"(a_scale_avg_abs_off),
               [A_SCALE_AVG_OFF] "i"(a_scale_avg_off), [B_SUPERBLK_DATA_STRIDE] "i"(b_superblk_data_stride),
               [B_SCALE_BYTES] "i"(b_scale_bytes), [B_SUBBLK_STRIDE] "i"(b_subblk_stride),
@@ -3704,6 +3721,7 @@ static void gemm_q4k_m1(const uint8_t * quant_a_ptr,
 
     const size_t   b_tile_stride   = k_blks * b_superblk_stride;
     const _Float16 hp_scale_0125   = (_Float16) 0.125f;
+    const _Float16 zp_q = (_Float16) 0.0625f;  // the zero points are 4.4 fixed point
 
     for (size_t ni = 0; ni < count_n; ni += 32) {
         uint8_t * b_data = (uint8_t *) quant_b_data + (ni / NB_COLS) * b_tile_stride;
@@ -3761,6 +3779,8 @@ static void gemm_q4k_m1(const uint8_t * quant_a_ptr,
             "vfwcvt.f.xu.v  v12, v10                         \n\t"
             "vfwcvt.f.xu.v  v13, v11                         \n\t"
             "vsetvli        t0, x0, e16, mf2                 \n\t"
+            "vfmul.vf       v12, v12, %[ZQ]                  \n\t"  // zp is 4.4 fixed point
+            "vfmul.vf       v13, v13, %[ZQ]                  \n\t"
             "vfmul.vf       v8, v8, ft0                      \n\t"
             "vfmul.vf       v24, v24, ft3                    \n\t"
             "vfmul.vf       v9, v8, fa0                      \n\t"
@@ -3820,7 +3840,7 @@ static void gemm_q4k_m1(const uint8_t * quant_a_ptr,
             "vsetvli        t0, x0, e32, m1                  \n\t"
             "vse32.v        v31, (%[DST])                    \n\t"
             : [A] "+&r"(a_data), [B] "+&r"(b_data)
-            : [DST] "r"(dst_c), [BK] "r"(k_blks), [HP0125] "f"(hp_scale_0125),
+            : [DST] "r"(dst_c), [BK] "r"(k_blks), [HP0125] "f"(hp_scale_0125), [ZQ] "f"(zp_q),
               [A_SUM_OFF] "i"(a_sum_off), [A_SCALE_AVG_OFF] "i"(a_scale_avg_off), [A_ROW_TAIL] "i"(a_row_blk_stride - a_scale_avg_off),
               [B_SUPERBLK_DATA_STRIDE] "i"(b_superblk_data_stride), [B_SCALE_BYTES] "i"(b_scale_bytes),
               [B_PAYLOAD] "i"(b_subblk_payload), [B_ZP_SUBBLK_STRIDE] "i"(b_zp_subblk_stride),
@@ -3884,6 +3904,7 @@ size_t gemm_i8i4_k256_rows(a_pack           ap,
 
     const size_t   b_tile_stride   = k_blks * b_superblk_stride;
     const _Float16 hp_scale_0125   = (_Float16) 0.125f;
+    const _Float16 zp_q = (_Float16) 0.0625f;  // the zero points are 4.4 fixed point
 
     for (size_t ni = 0; ni < count_n; ni += 32) {
         const uint8_t * b = quant_b_data + (ni / NB_COLS) * b_tile_stride;
@@ -3941,6 +3962,7 @@ size_t gemm_i8i4_k256_rows(a_pack           ap,
             "addi           %[A], %[A], 32                 \n\t"
             "addi           %[C], %[C], 32                 \n\t"
             "vsetvli        t0, x0, e16, mf2               \n\t"
+            "vfmul.vf       v12, v12, %[ZQ]                \n\t"  // zp is 4.4 fixed point
             "vfmul.vv       v13, v12, v9                   \n\t"
             "vfmul.vv       v14, v12, v10                  \n\t"
             "vfmul.vf       v8, v9, fa0                    \n\t"
@@ -3996,7 +4018,7 @@ size_t gemm_i8i4_k256_rows(a_pack           ap,
             "vse32.v        v30, (%[D0])                   \n\t"
             "vse32.v        v31, (%[D1])                   \n\t"
             : [A] "+&r"(a0), [C] "+&r"(a1), [B] "+&r"(b)
-            : [D0] "r"(c_ptr[0] + ni), [D1] "r"(c_ptr[1] + ni), [BK] "r"(k_blks), [S] "f"(hp_scale_0125),
+            : [D0] "r"(c_ptr[0] + ni), [D1] "r"(c_ptr[1] + ni), [BK] "r"(k_blks), [S] "f"(hp_scale_0125), [ZQ] "f"(zp_q),
               [DATA] "i"(b_superblk_data_stride), [SUM] "i"(a_sum_off), [AVG] "i"(a_scale_avg_off),
               [ZP] "i"(b_zp_area_bytes)
             : "t0", "t1", "t3", "t4", "t5", "t6", "s6", "fa0", "fa1", "fa2", "ft0", "ft1", "ft2", "ft3",
@@ -5314,10 +5336,10 @@ void moe_gemm_kernel_i8i4_m2_impl(const uint8_t ** quant_a_ptr,
 
                 "vfwcvt.f.f.v   v18, v14                \n\t"
 
-                // +asum*zp
+                // +asum*zp/16 (zp is 4.4 fixed point)
                 "vsetvli        t0, x0, e32, m1         \n\t"
-                "vfadd.vv       v16, v16, v2            \n\t"
-                "vfadd.vv       v17, v17, v4            \n\t"
+                "vfmacc.vf      v16, %[ZQ], v2          \n\t"
+                "vfmacc.vf      v17, %[ZQ], v4          \n\t"
                 "vfmul.vv       v16, v16, v18           \n\t"
                 "vfmul.vv       v17, v17, v18           \n\t"
 
@@ -5332,7 +5354,7 @@ void moe_gemm_kernel_i8i4_m2_impl(const uint8_t ** quant_a_ptr,
                 "vse32.v        v28, (%[DST0])          \n\t"
                 "vse32.v        v29, (%[DST1])          \n\t"
                 : [A0] "+r"(a_data0), [A1] "+r"(a_data1), [B] "+r"(b_data)
-                : [DST0] "r"(dst_c0), [DST1] "r"(dst_c1), [BK] "r"(k_blks)
+                : [DST0] "r"(dst_c0), [DST1] "r"(dst_c1), [BK] "r"(k_blks), [ZQ] "f"(1.0f / 16)
                 : "t0", "t1", "t2", "t3", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
                   "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
                   "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3");
