@@ -28,6 +28,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>  // for GGML_ASSERT
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -1849,13 +1850,19 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
     }
 
     int repack(ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_ASSERT(data_size == (size_t) (t->ne[0] * t->ne[1]) * sizeof(ggml_bf16_t));
+        repack_rows(t, static_cast<const ggml_bf16_t *>(data), [](ggml_bf16_t v) { return GGML_BF16_TO_FP32(v); });
+        return 0;
+    }
+
+  protected:
+    // the panels and row factors from rows of T, read through to_f32
+    template <typename T, typename F> static void repack_rows(ggml_tensor * t, const T * src, F to_f32) {
         const int64_t k  = t->ne[0];
         const int64_t m  = t->ne[1];
         const int64_t mp = bf16_ime_rows_pad(t);
-        GGML_ASSERT(data_size == (size_t) (k * m) * sizeof(ggml_bf16_t));
-        auto *       wt  = static_cast<uint16_t *>(t->data);
-        auto *       fw  = reinterpret_cast<float *>(wt + mp * k);
-        const auto * src = static_cast<const ggml_bf16_t *>(data);
+        auto *        wt = static_cast<uint16_t *>(t->data);
+        auto *        fw = reinterpret_cast<float *>(wt + mp * k);
         for (int64_t r = 0; r < mp; r++) {
             uint16_t * pd = wt + (r / 8) * 8 * k + (r % 8) * 8;
             if (r >= m) {
@@ -1865,18 +1872,34 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
                 fw[r] = 0;
                 continue;
             }
-            const ggml_bf16_t * sr   = src + r * k;
-            float               amax = 0;
+            const T * sr   = src + r * k;
+            float     amax = 0;
             for (int64_t l = 0; l < k; l++) {
-                amax = std::fmax(amax, std::fabs(GGML_BF16_TO_FP32(sr[l])));
+                amax = std::fmax(amax, std::fabs(to_f32(sr[l])));
             }
             const int   sh = bf16_ime_shift(amax);
             const float sc = std::ldexp(1.0f, sh);
             for (int64_t l = 0; l < k; l++) {
-                pd[(l / 8) * 64 + l % 8] = GGML_CPU_FP32_TO_FP16(GGML_BF16_TO_FP32(sr[l]) * sc);
+                pd[(l / 8) * 64 + l % 8] = GGML_CPU_FP32_TO_FP16(to_f32(sr[l]) * sc);
             }
             fw[r] = std::ldexp(1.0f, -sh);
         }
+    }
+};
+
+// The MoE routers (ffn_gate_inp), f32 in the model, through the same panels: f32 rounds to fp16
+// once at load, each row scaled as the bf16 weights are (GGML_SPACEMIT_BF16=1). The router picks
+// the experts, so a rounding can flip a choice: the ppl step's KLD says whether it does.
+// GGML_SPACEMIT_ROUTER_FP16=0 (read when the weights load) keeps them f32 on the CPU.
+static bool router_fp16_enabled() {
+    const char * e = getenv("GGML_SPACEMIT_ROUTER_FP16");
+    return e == nullptr || atoi(e) != 0;
+}
+
+class tensor_traits_f32_fp16 : public tensor_traits_bf16_fp16 {
+    int repack(ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_ASSERT(data_size == (size_t) (t->ne[0] * t->ne[1]) * sizeof(float));
+        repack_rows(t, static_cast<const float *>(data), [](float v) { return v; });
         return 0;
     }
 };
@@ -1905,6 +1928,7 @@ static const tensor_traits<block_q5_0, 32, 32>  q5_0_32x32_q8_0;
 static const tensor_traits_common               rvv_impl;
 // Impl By IME2's vfwmadot
 static const tensor_traits_bf16_fp16            bf16_fp16_ime;
+static const tensor_traits_f32_fp16             f32_fp16_ime;
 
 }  // namespace ggml::cpu::riscv64_spacemit
 
@@ -2065,6 +2089,19 @@ static const ggml::cpu::tensor_traits * ggml_riscv64_spacemit_get_optimal_repack
 #endif
             }
             break;
+        case GGML_TYPE_F32:
+            {
+#if defined(RISCV64_SPACEMIT_IME2)
+                // only the routers: other f32 weights are norms and small vectors
+                if (ggml_n_dims(cur) == 2 && cur->ne[0] % 8 == 0 && strstr(cur->name, "ffn_gate_inp") != nullptr &&
+                    ggml::cpu::riscv64_spacemit::bf16_ime_enabled() &&
+                    ggml::cpu::riscv64_spacemit::router_fp16_enabled() &&
+                    ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2) {
+                    return &ggml::cpu::riscv64_spacemit::f32_fp16_ime;
+                }
+#endif
+            }
+            break;
         default:
             break;
     }
@@ -2193,8 +2230,9 @@ static size_t ggml_backend_cpu_riscv64_spacemit_nbytes(ggml_backend_buffer_type_
         return total;
     };
 
-    if (tensor->type == GGML_TYPE_BF16 && ggml_riscv64_spacemit_get_optimal_repack_type(tensor)) {
-        // fp16 panels of 8 rows and a factor a row (tensor_traits_bf16_fp16)
+    if ((tensor->type == GGML_TYPE_BF16 || tensor->type == GGML_TYPE_F32) &&
+        ggml_riscv64_spacemit_get_optimal_repack_type(tensor)) {
+        // fp16 panels of 8 rows and a factor a row (tensor_traits_bf16_fp16, tensor_traits_f32_fp16)
         const size_t rows = (tensor->ne[1] + 7) / 8 * 8;
         return rows * tensor->ne[0] * sizeof(uint16_t) + rows * sizeof(float);
     }
@@ -2294,7 +2332,8 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
                     if (op->src[0]->type == GGML_TYPE_MXFP4 && !ggml_is_contiguous(op->src[1])) {
                         return false;
                     }
-                    if (op->src[0]->type == GGML_TYPE_BF16 && op->src[1]->nb[0] != sizeof(float)) {
+                    if ((op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32) &&
+                        op->src[1]->nb[0] != sizeof(float)) {
                         return false;  // tensor_traits_bf16_fp16 reads each token's row as a vector
                     }
                     if (op->src[0]->type == GGML_TYPE_F8_E4M3) {
