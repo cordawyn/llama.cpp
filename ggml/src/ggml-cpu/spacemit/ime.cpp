@@ -1623,9 +1623,18 @@ static int bf16_ime_shift(float amax) {
     return std::clamp(15 - e, -100, 100);
 }
 
-// Up to this many tokens, vfwmadot would compute mostly padding (it takes 16), so an RVV
-// product reads the panels instead.
-static constexpr int64_t bf16_ime_vec_tokens = 4;
+// Up to this many tokens an RVV product reads the panels instead of vfwmadot. Only one: the RVV
+// product's cost grows with each token, and vfwmadot's does not up to 8. On the BPI-SM10 a
+// token's bf16 products took 31 ms at 2 tokens and 48 at 4 on RVV, against 28 at 8 on the IME
+// (round 20261223-204223). GGML_SPACEMIT_BF16_VEC_TOKENS sets it in a measurement build.
+static int64_t bf16_ime_vec_tokens() {
+#ifdef GGML_BUILD_MEASURE
+    const char * e = getenv("GGML_SPACEMIT_BF16_VEC_TOKENS");
+    return e != nullptr ? atoll(e) : 1;
+#else
+    return 1;
+#endif
+}
 
 class tensor_traits_bf16_fp16 : public tensor_traits_base {
     bool work_size(int /* n_threads */, const ggml_tensor * op, size_t & size) override {
@@ -1635,8 +1644,9 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
         const int64_t k = op->src[0]->ne[0];
         const int64_t n = ggml_nrows(op->src[1]);
         // few tokens: 8 k fp16 a token (repeated); else a tile row of k fp16 a token, in groups of 8
-        const int64_t t = n <= bf16_ime_vec_tokens ? n : (n + 7) / 8 * 8;
-        const int64_t h = n <= bf16_ime_vec_tokens ? 8 * k * n : k * t;
+        const bool    v = n <= bf16_ime_vec_tokens();
+        const int64_t t = v ? n : (n + 7) / 8 * 8;
+        const int64_t h = v ? 8 * k * n : k * t;
         size            = h * sizeof(uint16_t) + t * sizeof(float) + 64;
         return true;
     }
@@ -1736,7 +1746,7 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        if (ggml_nrows(op->src[1]) <= bf16_ime_vec_tokens) {
+        if (ggml_nrows(op->src[1]) <= bf16_ime_vec_tokens()) {
             forward_vec(params, op);
             return true;
         }

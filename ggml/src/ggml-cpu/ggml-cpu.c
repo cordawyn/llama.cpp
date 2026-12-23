@@ -4225,7 +4225,8 @@ static inline void ggml_op_times_graph_end(struct ggml_op_times_run * r, int ith
 // one is not read as "the two paths are the same". Called from ggml_cpu_init.
 static void ggml_measure_warn_ignored(void) {
     static const char * const vars[] = { "GGML_OP_TIMES",  "GGML_OP_SHAPES",           "GGML_FA_TILE_STATS",
-                                         "GGML_RV_FA_DECODE", "GGML_SPACEMIT_GEMV_DIRECT" };
+                                         "GGML_RV_FA_DECODE", "GGML_SPACEMIT_GEMV_DIRECT",
+                                         "GGML_SPACEMIT_BF16_VEC_TOKENS" };
     for (size_t i = 0; i < sizeof(vars)/sizeof(vars[0]); i++) {
         if (getenv(vars[i]) != NULL) {
             fprintf(stderr,
