@@ -9671,7 +9671,8 @@ static void ggml_flash_attn_ext_reduce_partials(
 #if defined(__riscv_v) && defined(__riscv_v_intrinsic) && !defined(__riscv_xtheadvector)
 // One-token flash attention over a bf16 cache, for RVV. By default (GGML_RV_FA_DECODE=2) each
 // kept K row is loaded contiguously, once for the four heads, with a reduction per row and
-// head: on the BPI-SM10's A100s, at depth 4096, 13.4 ms a token against the generic path's 28.5.
+// head: on the BPI-SM10's A100s, at depth 4096, 13.4 ms a token against the generic path's 28.5
+// (before the prefetch below).
 // GGML_RV_FA_DECODE=1 scores a tile's rows by indexed loads down K's columns instead (146 ns a
 // row and head against the generic path's 90); GGML_RV_FA_DECODE=0 leaves it to the generic path.
 static int ggml_fa_rvv_decode_mode() {
@@ -9682,6 +9683,21 @@ static int ggml_fa_rvv_decode_mode() {
     // Mode 1's scoring is measurement-only and is not in this build; 0 still turns the path off.
     return e != nullptr && atoi(e) == 0 ? 0 : 2;
 #endif
+}
+
+// Mode 2 prefetches ahead: K rows a few rows before they are scored, V rows while K is scored.
+// The kept rows are scattered across the cache, so the hardware prefetcher cannot follow them.
+// GGML_RV_FA_PREFETCH=0 turns it off.
+static bool ggml_fa_rvv_prefetch() {
+    const char * e = getenv("GGML_RV_FA_PREFETCH");
+    return e == nullptr || atoi(e) != 0;
+}
+
+// Prefetches a row of n bytes for reading, a cache line at a time.
+static inline void ggml_fa_rvv_prefetch_row(const char * p, size_t n) {
+    for (size_t o = 0; o < n; o += CACHE_LINE_SIZE) {
+        __builtin_prefetch(p + o, 0, 3);
+    }
 }
 
 // Each thread takes a share of the KV columns (the mask's, or the row list's), for every query
@@ -9726,6 +9742,12 @@ static void ggml_compute_forward_flash_attn_ext_rvv_decode(
     constexpr int    NH   = 4;
     constexpr size_t TMAX = 64;
     const size_t tmax = std::min<size_t>(__riscv_vsetvlmax_e32m2(), TMAX);
+
+    // K rows prefetched this many rows ahead of their scoring
+    constexpr size_t KAHEAD = 4;
+    const bool   pf     = mode == 2 && ggml_fa_rvv_prefetch();
+    const size_t kbytes = DK*sizeof(uint16_t);
+    const size_t vbytes = DV*sizeof(uint16_t);
 
     uint32_t koff[TMAX], voff[TMAX];
     float    mval[TMAX];
@@ -9773,7 +9795,18 @@ static void ggml_compute_forward_flash_attn_ext_rvv_decode(
                 if (mode == 2) {
                     // each kept K row loaded contiguously, once for the four heads
                     const vfloat32m1_t z1 = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+                    if (pf) {
+                        for (size_t r = 0; r < std::min(t, KAHEAD); r++) {
+                            ggml_fa_rvv_prefetch_row(kbase + koff[r], kbytes);
+                        }
+                    }
                     for (size_t r = 0; r < t; r++) {
+                        if (pf) {
+                            if (r + KAHEAD < t) {
+                                ggml_fa_rvv_prefetch_row(kbase + koff[r + KAHEAD], kbytes);
+                            }
+                            ggml_fa_rvv_prefetch_row(vbase + voff[r], vbytes);
+                        }
                         const uint16_t * kr = (const uint16_t *) (kbase + koff[r]);
                         size_t w = __riscv_vsetvl_e32m4(DK);
                         vfloat32m4_t a0 = __riscv_vfmv_v_f_f32m4(0.0f, w);
