@@ -2024,6 +2024,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // LLAMA_MTP_PROMPT_WINDOW=N: a prompt batch (more tokens than any check, > 16) is caught up
+    // over its last N tokens per sequence only, after the draft memory of that sequence is
+    // cleared, as positions must stay consecutive. The draft then attends to those N and what
+    // follows. Unset (-1): every token, as before. Prompts cost the MTP layer per token.
+    int32_t prompt_window = -1;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2111,6 +2117,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        if (const char * w = getenv("LLAMA_MTP_PROMPT_WINDOW")) {
+            prompt_window = std::max(0, atoi(w));
+            SPC_INF("MTP catch-up over the last %d tokens of each prompt batch\n", prompt_window);
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2204,10 +2215,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
+            // the first token of each sequence to catch up: all of them, or a prompt's last window
+            std::vector<int32_t> k_first(i_batch_beg);
+            if (prompt_window >= 0 && !chain_heads && n_tokens > 16) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0 || i_batch_end[seq_id] - i_batch_beg[seq_id] + 1 <= prompt_window) {
+                        continue;
+                    }
+                    k_first[seq_id] = i_batch_end[seq_id] - prompt_window + 1;
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+            }
+
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
+                if (k < k_first[seq_id]) {
+                    continue;
+                }
 
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
@@ -2229,7 +2255,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
