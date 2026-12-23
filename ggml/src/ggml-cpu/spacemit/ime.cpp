@@ -1257,6 +1257,19 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
     }
 };
 
+// Prefill attention on vfwmadot (ime2::forward_flash_attn_ext_tiled), where IME2 runs and the
+// op fits it. GGML_SPACEMIT_FA_IME2=0 turns it off, read each call so a test can switch it.
+static bool fa_ime2_fits(const ggml_tensor * op) {
+#if defined(RISCV64_SPACEMIT_IME2)
+    const char * env = getenv("GGML_SPACEMIT_FA_IME2");
+    return ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 && !(env && env[0] == '0') &&
+           spacemit_kernels::ime2::flash_attn_ext_tiled_supported(op);
+#else
+    GGML_UNUSED(op);
+    return false;
+#endif
+}
+
 class tensor_traits_common : public tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) override {
         switch (op->op) {
@@ -1280,6 +1293,12 @@ class tensor_traits_common : public tensor_traits_base {
                     size_t decode   = sizeof(float) * (neq2 * n_chunks * (2 + DV) + n_tasks * (DK + 2 * DV));
 
                     size = MAX(prefill, decode);
+#if defined(RISCV64_SPACEMIT_IME2)
+                    // sized on the thread that plans the graph, whatever its VLEN
+                    if (fa_ime2_fits(op)) {
+                        size = MAX(size, spacemit_kernels::ime2::flash_attn_ext_tiled_work_size(op, n_tasks));
+                    }
+#endif
                 }
                 return true;
             default:
@@ -1512,6 +1531,18 @@ class tensor_traits_common : public tensor_traits_base {
         const bool supported_types = (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
         const bool supported_shape = (DK > 0 && DK <= 128 && DV > 0 && DV <= 128);
         const bool supported_vlen  = (__riscv_vlenb() == 128);
+
+#if defined(RISCV64_SPACEMIT_IME2)
+        if (supported_prec && supported_vlen && !params->use_ref && fa_ime2_fits(dst) &&
+            params->wsize >= spacemit_kernels::ime2::flash_attn_ext_tiled_work_size(dst, params->nth)) {
+            // every thread joins: it packs a share of the cache before its rows
+            const int64_t nr = neq1 * neq2 * neq3;
+            const int64_t dr = (nr + params->nth - 1) / params->nth;
+            const int64_t r0 = MIN(dr * params->ith, nr);
+            spacemit_kernels::ime2::forward_flash_attn_ext_tiled(params, dst, r0, MIN(r0 + dr, nr));
+            return;
+        }
+#endif
 
         if (!(supported_prec && supported_types && supported_shape && supported_vlen)) {
             ggml_compute_forward_flash_attn_ext(params, dst);
