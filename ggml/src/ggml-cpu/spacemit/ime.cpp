@@ -610,7 +610,56 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 
         if (gemm_n_stride == gemm_n && tcm_buffer != nullptr && per_mb_rows_wsize <= tcm_buffer_size &&
             !(panels && panel_fits) && !direct) {
-            for (int64_t m_start = ith * row_align; m_start < gemm_m; m_start += row_align * nth) {
+            int64_t g_first = ith;  // this thread's groups of row_align rows: ith, ith + nth, ...
+            if constexpr (std::is_same_v<BLOC_TYPE, block_q8_0> && INTER_SIZE == 32 && NB_COLS == 32) {
+                // Up to kGroups of this thread's 8-row groups in the TCM at once, and k in chunks of
+                // kChunk blocks: a chunk of a 32-column panel (17 KiB) stays in L1 while every group
+                // in the TCM runs it, the sums kept in ctile between chunks (the same bits as one
+                // pass). One group at a time read all the weights per 8 rows: at k 8192
+                // (hc_attn_down_inject, 2.3 MB) that ran at the DRAM's rate, 420 GOP/s.
+                constexpr int64_t kGroups = 8;
+                constexpr int64_t kChunk  = 16;
+                const int64_t     full    = gemm_m / 8;
+                const int64_t     mine    = full > ith ? (full - ith + nth - 1) / nth : 0;
+                const int64_t     fit     = std::min<int64_t>(kGroups, tcm_buffer_size / per_mb_rows_wsize);
+                if (rows8 && mine >= 2 && fit >= 2) {
+                    const int64_t     passes   = (mine + fit - 1) / fit;
+                    const int64_t     per_pass = (mine + passes - 1) / passes;
+                    const int64_t     a_chunk  = per_mb_rows_wsize / a_k_blks;        // a group's k-block
+                    const int64_t     b_chunk  = NB_COLS * (row_stride_b / b_k_blks);  // a panel's k-block
+                    uint8_t *         tcm      = static_cast<uint8_t *>(tcm_buffer);
+                    alignas(64) float ctile[kGroups * 8 * NB_COLS];
+                    for (int64_t done = 0; done < mine; done += per_pass) {
+                        const int64_t ng = std::min(per_pass, mine - done);
+                        for (int64_t g = 0; g < ng; g++) {
+                            spacemit_kernels::rvv::memcpy1d(
+                                tcm + g * per_mb_rows_wsize,
+                                quant_a_buffer + (ith + (done + g) * nth) * 8 * row_stride_a, per_mb_rows_wsize);
+                        }
+                        for (int64_t ni = 0; ni < gemm_n; ni += NB_COLS) {
+                            const uint8_t * panel = reinterpret_cast<const uint8_t *>(w_data) + ni * row_stride_b;
+                            for (int64_t kb = 0; kb < b_k_blks; kb += kChunk) {
+                                const int64_t kn = std::min(kChunk, b_k_blks - kb);
+                                for (int64_t g = 0; g < ng; g++) {
+                                    spacemit_kernels::ime2::gemm_kernel_i8i8_m8_panel(
+                                        tcm + g * per_mb_rows_wsize + kb * a_chunk, panel + kb * b_chunk,
+                                        ctile + g * 8 * NB_COLS, kn, NB_COLS, kb > 0);
+                                }
+                            }
+                            const int64_t nn = std::min<int64_t>(NB_COLS, gemm_n - ni);
+                            for (int64_t g = 0; g < ng; g++) {
+                                const int64_t m0 = (ith + (done + g) * nth) * 8;
+                                for (int64_t r = 0; r < 8; r++) {
+                                    memcpy(output + (m0 + r) * gemm_n + ni, ctile + (g * 8 + r) * NB_COLS,
+                                           nn * sizeof(float));
+                                }
+                            }
+                        }
+                    }
+                    g_first = ith + mine * nth;
+                }
+            }
+            for (int64_t m_start = g_first * row_align; m_start < gemm_m; m_start += row_align * nth) {
                 uint8_t * b_col    = reinterpret_cast<uint8_t *>(w_data);
                 uint8_t * b_col_zp = block_type_has_zp<BLOC_TYPE>() ? b_col : nullptr;
 

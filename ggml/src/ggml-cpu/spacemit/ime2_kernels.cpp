@@ -5112,7 +5112,8 @@ static void gemm_kernel_i8i8_m4(size_t          blk_len,
 // of rows 0-3 and drops them. A in 8-row blocks of 320 B a k-block: [f32 * 8] [s16 * 8] [16 B
 // padding] [int8 * 32 * 8], the data 64-byte aligned when the block is. B is loaded into v16-v23
 // (the accumulators are free then); the accumulators' second registers hold rows 4-7. Output rows
-// 0-3 build up in v28-v31, rows 4-7 in v8-v11.
+// 0-3 build up in v28-v31, rows 4-7 in v8-v11. With acc they start from c: the k-blocks are added
+// in order, so a k split into chunks gives the same bits as one pass.
 static void gemm_kernel_i8i8_m8(size_t          blk_len,
                          const uint8_t * quant_a_ptr,
                          const uint8_t * quant_b_data,
@@ -5121,7 +5122,9 @@ static void gemm_kernel_i8i8_m8(size_t          blk_len,
                          size_t          count_m,
                          size_t          count_n,
                          size_t          k_blks,
-                         size_t          ldc) {
+                         size_t          ldc,
+                         bool            acc = false) {
+    const size_t from_c = acc;
     GGML_ASSERT(blk_len == 32);
     int64_t b_data_stride = k_blks * sizeof(ggml_fp16_t) + k_blks * blk_len;
     for (size_t ni = 0; ni < count_n; ni += 32) {
@@ -5132,6 +5135,24 @@ static void gemm_kernel_i8i8_m8(size_t          blk_len,
 
         asm volatile(
             "vsetvli        t0, zero, e32, m1     \n\t"
+            "beqz           %[ACC], ZERO%=        \n\t"
+            "vle32.v        v28, (%[DST])         \n\t"
+            "add            t2, %[DST], %[LDC]    \n\t"
+            "vle32.v        v29, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vle32.v        v30, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vle32.v        v31, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vle32.v        v8, (t2)              \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vle32.v        v9, (t2)              \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vle32.v        v10, (t2)             \n\t"
+            "add            t2, t2, %[LDC]        \n\t"
+            "vle32.v        v11, (t2)             \n\t"
+            "j              BLK_LOOP%=            \n\t"
+            "ZERO%=:                              \n\t"
             "vxor.vv        v28, v28, v28         \n\t"
             "vxor.vv        v29, v29, v29         \n\t"
             "vxor.vv        v30, v30, v30         \n\t"
@@ -5247,11 +5268,15 @@ static void gemm_kernel_i8i8_m8(size_t          blk_len,
             "add            t2, t2, %[LDC]        \n\t"
             "vse32.v        v11, (t2)             \n\t"
             : [A] "+r"(a_data), [B] "+r"(b_data), [BK] "+r"(bk)
-            : [DST] "r"(dst_c), [LDC] "r"(ldc * 4)
+            : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [ACC] "r"(from_c)
             : "t0", "t2", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
               "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
               "v30", "v31", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "memory");
     }
+}
+
+void gemm_kernel_i8i8_m8_panel(const uint8_t * a, const uint8_t * b, float * c, size_t k_blks, size_t ldc, bool acc) {
+    gemm_kernel_i8i8_m8(32, a, b, nullptr, c, 8, 32, k_blks, ldc, acc);
 }
 
 static void moe_m2_gemm_kernel_i8i4_impl(size_t           blk_len,

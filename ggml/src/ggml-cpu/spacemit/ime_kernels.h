@@ -188,6 +188,10 @@ size_t gemm_kernel_i8i8_r8(size_t          blk_len,
                            size_t          k_blks,
                            size_t          ldc);
 
+// One 32-column panel of the 8-row kernel over k_blks k-blocks: a, an 8-row group's first block
+// (320 B each); b, the panel's (32 scales, then 32 x 32 int8). With acc the sums start from c.
+void gemm_kernel_i8i8_m8_panel(const uint8_t * a, const uint8_t * b, float * c, size_t k_blks, size_t ldc, bool acc);
+
 size_t gemm_kernel_i8mxfp4(size_t          blk_len,
                            const uint8_t * quant_a_ptr,
                            const uint8_t * quant_b_data,
