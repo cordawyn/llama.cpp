@@ -1809,41 +1809,61 @@ class tensor_traits_bf16_fp16 : public tensor_traits_base {
         const vuint32m1_t tok  = __riscv_vsrl_vx_u32m1(j, 3, vl32);  // token, 0-3
         const vuint32m1_t off  = __riscv_vadd_vv_u32m1(__riscv_vmul_vx_u32m1(tok, (uint32_t) nb1, vl32),
                                                        __riscv_vsll_vx_u32m1(col, 2, vl32), vl32);
-        alignas(64) float c[8 * 64];
-        for (int64_t blk = b0; blk < b1; blk++) {
-            const int64_t    p0 = (blk / gb) * 4;
-            const int64_t    g0 = (blk % gb) * 2;
-            const uint16_t * a0 = at + g0 * 8 * k, *a1 = g0 + 1 < ng ? a0 + 8 * k : a0;
+        // k in chunks: a chunk of the 4 panels (64 KiB) stays in cache while up to kBlocks blocks
+        // of the same panels run it, their sums kept in cbuf between chunks (same bits as one
+        // pass). Unchunked, a block at k 8192 read 768 KB that nothing reused, and the product
+        // ran at the memory's rate (hc_ffn_down_inject, 170 GOP/s).
+        constexpr int64_t                      kChunk8 = 128;  // tiles of 8 k: 1,024 values
+        constexpr int64_t                      kBlocks = 16;   // their sums: 32 KiB
+        static thread_local std::vector<float> cbuf;
+        cbuf.resize(kBlocks * 8 * 64);
+        for (int64_t blk = b0; blk < b1;) {
+            const int64_t p0  = (blk / gb) * 4;
+            const int64_t end = std::min({ b1, (blk / gb + 1) * gb, blk + kBlocks });
             const uint16_t * b[4];
-            for (int q = 0; q < 4; q++) {
-                b[q] = wt + std::min(p0 + q, np - 1) * 8 * k;
+            for (int64_t kk = 0; kk < k8; kk += kChunk8) {
+                const int64_t kn = std::min(kChunk8, k8 - kk);
+                for (int q = 0; q < 4; q++) {
+                    b[q] = wt + std::min(p0 + q, np - 1) * 8 * k + kk * 64;
+                }
+                for (int64_t bb = blk; bb < end; bb++) {
+                    const int64_t    g0 = (bb % gb) * 2;
+                    const uint16_t * a0 = at + g0 * 8 * k + kk * 64;
+                    const uint16_t * a1 = g0 + 1 < ng ? a0 + 8 * k : a0;
+                    spacemit_kernels::ime2::fp16_gemm_kernel_g2p4(a0, a1, b, kn, cbuf.data() + (bb - blk) * 8 * 64,
+                                                                  kk > 0);
+                }
             }
-            spacemit_kernels::ime2::fp16_gemm_kernel_g2p4(a0, a1, b, k8, c);
-            for (int gi = 0; gi < 2 && g0 + gi < ng; gi++) {
-                const int64_t t0 = (g0 + gi) * 8;
-                for (int q = 0; q < 4 && p0 + q < np; q++) {
-                    const int64_t r0   = (p0 + q) * 8;
-                    const float * tile = c + (gi * 4 + q) * 64;
-                    if (t0 + 8 <= n && r0 + 8 <= m) {
-                        const vfloat32m1_t wv = __riscv_vrgather_vv_f32m1(__riscv_vle32_v_f32m1(fw + r0, 8), col, vl32);
-                        for (int h = 0; h < 2; h++) {
-                            const vfloat32m1_t tv =
-                                __riscv_vrgather_vv_f32m1(__riscv_vle32_v_f32m1(fx + t0 + 4 * h, 4), tok, vl32);
-                            vfloat32m1_t v = __riscv_vle32_v_f32m1(tile + 32 * h, vl32);
-                            v              = __riscv_vfmul_vv_f32m1(__riscv_vfmul_vv_f32m1(v, wv, vl32), tv, vl32);
-                            __riscv_vsuxei32_v_f32m1(
-                                reinterpret_cast<float *>(dst + (t0 + 4 * h) * nb1 + r0 * sizeof(float)), off, v, vl32);
-                        }
-                    } else {
-                        for (int64_t i = 0; i < 8 && t0 + i < n; i++) {
-                            float * d = reinterpret_cast<float *>(dst + (t0 + i) * nb1);
-                            for (int64_t jj = 0; jj < 8 && r0 + jj < m; jj++) {
-                                d[r0 + jj] = tile[i * 8 + jj] * fw[r0 + jj] * fx[t0 + i];
+            for (int64_t bb = blk; bb < end; bb++) {
+                const int64_t g0 = (bb % gb) * 2;
+                const float * c  = cbuf.data() + (bb - blk) * 8 * 64;
+                for (int gi = 0; gi < 2 && g0 + gi < ng; gi++) {
+                    const int64_t t0 = (g0 + gi) * 8;
+                    for (int q = 0; q < 4 && p0 + q < np; q++) {
+                        const int64_t r0   = (p0 + q) * 8;
+                        const float * tile = c + (gi * 4 + q) * 64;
+                        if (t0 + 8 <= n && r0 + 8 <= m) {
+                            const vfloat32m1_t wv = __riscv_vrgather_vv_f32m1(__riscv_vle32_v_f32m1(fw + r0, 8), col, vl32);
+                            for (int h = 0; h < 2; h++) {
+                                const vfloat32m1_t tv =
+                                    __riscv_vrgather_vv_f32m1(__riscv_vle32_v_f32m1(fx + t0 + 4 * h, 4), tok, vl32);
+                                vfloat32m1_t v = __riscv_vle32_v_f32m1(tile + 32 * h, vl32);
+                                v              = __riscv_vfmul_vv_f32m1(__riscv_vfmul_vv_f32m1(v, wv, vl32), tv, vl32);
+                                __riscv_vsuxei32_v_f32m1(
+                                    reinterpret_cast<float *>(dst + (t0 + 4 * h) * nb1 + r0 * sizeof(float)), off, v, vl32);
+                            }
+                        } else {
+                            for (int64_t i = 0; i < 8 && t0 + i < n; i++) {
+                                float * d = reinterpret_cast<float *>(dst + (t0 + i) * nb1);
+                                for (int64_t jj = 0; jj < 8 && r0 + jj < m; jj++) {
+                                    d[r0 + jj] = tile[i * 8 + jj] * fw[r0 + jj] * fx[t0 + i];
+                                }
                             }
                         }
                     }
                 }
             }
+            blk = end;
         }
         return true;
     }

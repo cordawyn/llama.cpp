@@ -6175,17 +6175,27 @@ size_t moe_m2_gemm_kernel_i8i5(size_t           blk_len,
 }
 
 // vfwmadot vd, A, B: vd,vd+1 += A (8 tokens x 8 k) * transpose(B (8 rows x 8 k)), f32, summed
-// exactly and rounded once. Each k-step loads 2 A and 4 B tiles for 8 products.
+// exactly and rounded once. Each k-step loads 2 A and 4 B tiles for 8 products. With acc the
+// sums start from c, so a k split into chunks gives the same bits as one pass.
 void fp16_gemm_kernel_g2p4(const uint16_t *       a0,
                            const uint16_t *       a1,
                            const uint16_t * const b[4],
                            size_t                 k8,
-                           float *                c) {
+                           float *                c,
+                           bool                   acc) {
     const uint16_t *b0 = b[0], *b1 = b[1], *b2 = b[2], *b3 = b[3];
+    const size_t    from_c = acc;
     asm volatile(
         "vsetvli        t0, x0, e32, m8         \n\t"
+        "beqz           %[ACC], 3f              \n\t"
+        "vle32.v        v16, (%[C])             \n\t"
+        "addi           t1, %[C], 1024          \n\t"
+        "vle32.v        v24, (t1)               \n\t"
+        "j              4f                      \n\t"
+        "3:                                     \n\t"
         "vxor.vv        v16, v16, v16           \n\t"
         "vxor.vv        v24, v24, v24           \n\t"
+        "4:                                     \n\t"
         "vsetvli        t0, x0, e16, m1         \n\t"
         "beqz           %[K], 2f                \n\t"
         "1:                                     \n\t"
@@ -6217,7 +6227,7 @@ void fp16_gemm_kernel_g2p4(const uint16_t *       a0,
         "addi           t1, %[C], 1024          \n\t"
         "vse32.v        v24, (t1)               \n\t"
         : [A0] "+r"(a0), [A1] "+r"(a1), [B0] "+r"(b0), [B1] "+r"(b1), [B2] "+r"(b2), [B3] "+r"(b3), [K] "+r"(k8)
-        : [C] "r"(c)
+        : [C] "r"(c), [ACC] "r"(from_c)
         : "t0", "t1", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v16", "v17", "v18", "v19", "v20", "v21", "v22",
           "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
 }
