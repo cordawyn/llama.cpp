@@ -95,8 +95,23 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
-    for (const auto & [buft, mb] : memory_breakdown) {
+    // The CPU's extra buffer types (ggml's repack, AMX, SpaceMIT's) and ACCEL devices' buffers
+    // live in host memory, but most leave is_host unset: count them as host, or the estimate
+    // misses the repacked weights.
+    const auto in_host_memory = [](ggml_backend_buffer_type_t buft) {
         if (ggml_backend_buft_is_host(buft)) {
+            return true;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (!dev) {
+            return false;
+        }
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        return type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL;
+    };
+
+    for (const auto & [buft, mb] : memory_breakdown) {
+        if (in_host_memory(buft)) {
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;
