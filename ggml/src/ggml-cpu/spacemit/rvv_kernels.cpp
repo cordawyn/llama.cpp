@@ -3987,8 +3987,78 @@ static __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *      
     }
 }
 
-// The fork's entry point, for one snapshot slot and no replay. Each thread takes whole
-// heads. tcm/tcm_size is this worker's TCM buffer, or null.
+// Replays one head's pending tokens (ggml_gated_delta_net_ext's replay: k, v, gate and beta from
+// src 6 to 8, no output) from s_in into s_out, in place when they are the same. With none, the
+// input state is copied: under keep it is the op's state.
+static void gdn_replay_head(const ggml_tensor * op,
+                            int64_t             n_rep,
+                            int64_t             ik1,
+                            int64_t             iv1,
+                            int64_t             iv3,
+                            const float *       s_in,
+                            float *             s_out,
+                            float *             decay,
+                            bool                kda) {
+    const ggml_tensor * pk     = op->src[6];
+    const ggml_tensor * pv     = op->src[7];
+    const ggml_tensor * pgb    = op->src[8];
+    const int64_t       n_pend = ggml_get_op_params_i32(op, 1);
+    const int64_t       S_v    = pv->ne[0];
+    const char *        k_base = (const char *) pk->data + iv3 * pk->nb[3] + ik1 * pk->nb[1];
+    const char *        v_base = (const char *) pv->data + iv3 * pv->nb[3] + iv1 * pv->nb[1];
+    const char *        g_base = (const char *) pgb->data + iv3 * pgb->nb[3] + iv1 * pgb->nb[1];
+
+    if (n_rep == 0) {
+        if (s_out != s_in) {
+            memcpy(s_out, s_in, (size_t) (S_v * S_v) * sizeof(float));
+        }
+        return;
+    }
+    const float * s_cur = s_in;
+    for (int64_t t = 0; t < n_rep; ++t) {
+        const float * k    = (const float *) (k_base + t * pk->nb[2]);
+        const float * v    = (const float *) (v_base + t * pv->nb[2]);
+        const float * g    = (const float *) (g_base + t * pgb->nb[2]);
+        const float   beta = *(const float *) (g_base + (n_pend + t) * pgb->nb[2]);
+
+        float decay_scalar = 0.0f;
+        if (kda) {
+            for (int64_t i = 0; i < S_v; ++i) {
+                decay[i] = expf(g[i]);
+            }
+        } else {
+            decay_scalar = expf(g[0]);
+        }
+        // the fused row update, its query dot unused
+        if (S_v <= (int64_t) __riscv_vsetvlmax_e32m4()) {
+            const size_t       vl = __riscv_vsetvl_e32m4(S_v);
+            const vfloat32m4_t kv = __riscv_vle32_v_f32m4(k, vl);
+            const vfloat32m4_t dv = kda ? __riscv_vle32_v_f32m4(decay, vl) : __riscv_vfmv_v_f_f32m4(decay_scalar, vl);
+            for (int64_t j = 0; j < S_v; ++j) {
+                rvv_gdn_fused_row_f32(s_out + j * S_v, s_cur + j * S_v, kv, kv, dv, v[j], beta, 0.0f, 0.0f, vl);
+            }
+        } else if (S_v <= (int64_t) __riscv_vsetvlmax_e32m8()) {
+            const size_t       vl = __riscv_vsetvl_e32m8(S_v);
+            const vfloat32m8_t kv = __riscv_vle32_v_f32m8(k, vl);
+            const vfloat32m8_t dv = kda ? __riscv_vle32_v_f32m8(decay, vl) : __riscv_vfmv_v_f_f32m8(decay_scalar, vl);
+            for (int64_t j = 0; j < S_v; ++j) {
+                rvv_gdn_fused_row_f32(s_out + j * S_v, s_cur + j * S_v, kv, kv, dv, v[j], beta, 0.0f, 0.0f, vl);
+            }
+        } else {
+            if (s_out != s_cur) {
+                memcpy(s_out, s_cur, (size_t) (S_v * S_v) * sizeof(float));
+            }
+            for (int64_t j = 0; j < S_v; ++j) {
+                const auto dots = rvv_gdn_decay_dots_f32_impl<false>(s_out + j * S_v, decay, decay_scalar, k, nullptr, S_v, kda);
+                rvv_gdn_update_f32(s_out + j * S_v, k, (v[j] - dots.state_k) * beta, S_v);
+            }
+        }
+        s_cur = s_out;
+    }
+}
+
+// The fork's entry point, for one snapshot slot, with or without a replay. Each thread takes
+// whole heads. tcm/tcm_size is this worker's TCM buffer, or null.
 static void forward_gated_delta_net_heads(const ggml_compute_params * params, ggml_tensor * op, void * tcm,
                                           size_t tcm_size) {
     const ggml_tensor * src_q     = op->src[0];
@@ -4046,6 +4116,20 @@ static void forward_gated_delta_net_heads(const ggml_compute_params * params, gg
                        S_v <= (int64_t) __riscv_vsetvlmax_e32m8();
     const bool two_pass = !fused && !transposed && !chunked;
     std::vector<float> scratch(two_pass ? (size_t) (3 * S_v) : kda ? (size_t) S_v : 0);
+
+    // A drafter that rolls back (ggml_gated_delta_net_ext): each sequence's pending tokens run
+    // first, into the state output. With keep, that is the op's state, and the batch's own
+    // tokens run on in scratch, their state dropped.
+    const ggml_tensor * src_n_rep = op->src[9];
+    const bool          keep      = src_n_rep != nullptr && ggml_get_op_params_i32(op, 2) != 0;
+    float *             keep_state = nullptr;
+    if (keep) {
+        static thread_local std::vector<float> buf;
+        if (buf.size() < (size_t) state_elems) {
+            buf.resize(state_elems);
+        }
+        keep_state = buf.data();
+    }
     float * decay   = scratch.data();
     float * delta   = two_pass ? decay + S_v : nullptr;
     float * state_q = two_pass ? delta + S_v : nullptr;
@@ -4064,12 +4148,22 @@ static void forward_gated_delta_net_heads(const ggml_compute_params * params, gg
         float *       state_dst = state_out_base + (iv3 * H + iv1) * state_elems;
         const float * s_in      = state_in_base + iv3 * state_seq_stride + iv1 * state_elems;
         float *       attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+
+        const int64_t n_rep = src_n_rep ? ((const int32_t *) src_n_rep->data)[iv3] : 0;
+        GGML_ASSERT(n_rep >= 0 && n_rep <= (src_n_rep ? ggml_get_op_params_i32(op, 1) : 0));
+        if (n_rep > 0 || keep) {
+            gdn_replay_head(op, n_rep, ik1, iv1, iv3, s_in, state_dst, decay, kda);
+            s_in = state_dst;
+        }
+        // where the batch's own tokens leave the state
+        float * state_new = keep ? keep_state : state_dst;
+
         if (chunked) {
-            gdn_chunked_head(chunk_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, state_dst, attn_data);
+            gdn_chunked_head(chunk_args, iq1, ik1, iv1, iq3, ik3, iv3, s_in, state_new, attn_data);
             continue;
         }
 
-        float * s_out = transposed ? tcm_state : state_dst;
+        float * s_out = transposed ? tcm_state : state_new;
         if (transposed) {
             gdn_transpose(S_v, S_v, s_in, S_v, s_out, S_v);
         } else if (!fused && s_out != s_in) {
@@ -4157,7 +4251,7 @@ static void forward_gated_delta_net_heads(const ggml_compute_params * params, gg
             }
             attn_data += S_v * H;
         }
-        if (transposed) {
+        if (transposed && !keep) {
             gdn_transpose(S_v, S_v, s_out, S_v, state_dst, S_v);
         }
     }
