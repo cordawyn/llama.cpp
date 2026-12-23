@@ -1489,8 +1489,8 @@ class tensor_traits_common : public tensor_traits_base {
                 ggml_compute_forward_concat(params, op);
                 return true;
             case GGML_OP_GATED_DELTA_NET:
-                // the generic kernel does the replay of pending tokens (op param 1)
-                if (params->use_ref || ggml_get_op_params_i32(op, 1) != 0) {
+                // the generic kernel replays pending tokens and keeps the state after them
+                if (params->use_ref || gdn_replays(op)) {
                     return false;
                 }
                 switch (op->src[0]->type) {
@@ -1507,6 +1507,26 @@ class tensor_traits_common : public tensor_traits_base {
                 }
             default:
                 break;
+        }
+        return false;
+    }
+
+    // Whether a GATED_DELTA_NET needs the generic kernel's replay. The replay inputs are in every
+    // graph once a drafter can roll back, but a batch longer than the draft (a prompt's) keeps
+    // nothing and usually replays nothing: it is the plain op.
+    static bool gdn_replays(const ggml_tensor * op) {
+        const ggml_tensor * n_rep = op->src[9];
+        if (n_rep == nullptr) {
+            return false;
+        }
+        if (ggml_get_op_params_i32(op, 2) != 0) {
+            return true;
+        }
+        const int32_t * reps = (const int32_t *) n_rep->data;
+        for (int64_t s = 0; s < ggml_nelements(n_rep); ++s) {
+            if (reps[s] != 0) {
+                return true;
+            }
         }
         return false;
     }
