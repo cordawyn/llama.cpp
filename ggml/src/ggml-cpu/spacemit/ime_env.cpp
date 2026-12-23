@@ -268,7 +268,8 @@ spine_env_info::spine_env_info() {
     if (!user_disable_tcm) {
         spine_mem_pool_tcm_info tcm_info;
         if (spine_mem_pool_tcm_init(&tcm_info)) {
-            use_tcm      = tcm_info.available;
+            // The blocks belong to the A100s: without one to bind a thread to (the X100s), no TCM.
+            use_tcm      = tcm_info.available && !perfer_core_ids.empty();
             tcm_blk_size = tcm_info.blk_size;
             GGML_LOG_DEBUG("CPU_RISCV64_SPACEMIT: tcm is available, blk_size: %zu, blk_num: %zu, is_fake_tcm: %d\n",
                            tcm_info.blk_size, tcm_info.blk_num, tcm_info.is_fake_tcm);
