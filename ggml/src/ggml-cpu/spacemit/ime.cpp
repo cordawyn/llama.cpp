@@ -1959,7 +1959,10 @@ static const ggml::cpu::tensor_traits * ggml_riscv64_spacemit_get_optimal_repack
                     return &ggml::cpu::riscv64_spacemit::q4_0_32x256_q8_0;
                 }
 
-                if (cur->ne[1] % 32 == 0 && (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
+                // a 2-D weight of other row counts too (MTP's hc_ffn_down_inject, 260 rows), its last
+                // row group padded
+                if ((cur->ne[1] % 32 == 0 || ggml_n_dims(cur) == 2) &&
+                    (ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2)) {
                     return &ggml::cpu::riscv64_spacemit::q4_0_32x32_q8_0;
                 }
 #endif
@@ -2289,6 +2292,9 @@ static size_t ggml_backend_cpu_riscv64_spacemit_nbytes(ggml_backend_buffer_type_
             break;
         case GGML_TYPE_Q8_0:
             nbytes = remap_block_nbytes(sizeof(block_q8_0), sizeof(block_q8_0), 32);
+            break;
+        case GGML_TYPE_Q4_0:
+            nbytes = remap_block_nbytes(sizeof(block_q4_0), sizeof(block_q4_0), 32);
             break;
         case GGML_TYPE_Q2_K:
             nbytes = remap_block_nbytes(sizeof(block_q2_K), sizeof(spacemit_kernels::nrow_block_q2_k<1>));
