@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(GGML_USE_SPACEMIT)
@@ -760,7 +762,20 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // LLAMA_MTP_VOCAB=N: draft over the first N token ids only (a multiple of 32, as the IME
+    // kernels take), the rest at -inf. Byte-level BPE numbers tokens by merge rank, roughly by
+    // frequency, and the head is most of a draft token's read. Off by default.
+    const char *  vocab_env = getenv("LLAMA_MTP_VOCAB");
+    const int64_t n_keep    = vocab_env ? atoll(vocab_env) / 32 * 32 : 0;
+    if (n_keep > 0 && n_keep < model.output->ne[1]) {
+        ggml_tensor * head = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_keep, model.output->nb[1], 0);
+        cur = build_lora_mm(head, cur);
+        ggml_tensor * rest = ggml_fill(ctx0,
+                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1] - n_keep, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, rest, 0);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
