@@ -2,7 +2,11 @@
 
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+
+struct ggml_tensor;
+struct ggml_compute_params;
 
 namespace spacemit_kernels {
 
@@ -222,5 +226,13 @@ size_t moe_m2_gemm_kernel_i8i5(size_t           blk_len,
                                size_t           count_n,
                                size_t           k_blks,
                                size_t           ldc);
+
+// Prefill flash attention on vfwmadot (ported from SpaceMIT's standalone backend): batches of 64
+// queries or more, an f16 or bf16 cache, heads up to 256 wide and a multiple of 32. Every thread
+// must call forward_flash_attn_ext_tiled, with or without rows of its own: it packs a share of the
+// cache, then waits for the others.
+bool   flash_attn_ext_tiled_supported(const ggml_tensor * dst);
+size_t flash_attn_ext_tiled_work_size(const ggml_tensor * dst, int nth);
+void   forward_flash_attn_ext_tiled(const ggml_compute_params * params, ggml_tensor * dst, int64_t ir0, int64_t ir1);
 }  // namespace ime2
 }  // namespace spacemit_kernels
