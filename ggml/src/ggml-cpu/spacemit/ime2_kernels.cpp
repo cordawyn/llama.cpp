@@ -3119,7 +3119,10 @@ static void gemm_kernel_i8i4_m4(size_t          blk_len,
                                 size_t          count_m,
                                 size_t          count_n,
                                 size_t          k_blks,
-                                size_t          ldc) {
+                                size_t          ldc,
+                                bool            acc = false) {
+    const size_t from_c = acc;
+    GGML_ASSERT(!acc || quant_b_zp == NULL);  // only the path without zero points starts from c
     int64_t b_data_stride =
         k_blks * (sizeof(ggml_fp16_t) + 16 * sizeof(int8_t) + (quant_b_zp != NULL ? sizeof(int8_t) : 0));
     if (quant_b_zp == NULL) {
@@ -3238,11 +3241,23 @@ static void gemm_kernel_i8i4_m4(size_t          blk_len,
                   "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3");
 #else
             asm volatile(
-                "vsetvli        t0, x0, e16, m1         \n\t"
+                "vsetvli        t0, x0, e32, m1         \n\t"
+                "beqz           %[ACC], ZERO%=          \n\t"
+                "vle32.v        v28, (%[DST])           \n\t"
+                "add            t2, %[DST], %[LDC]      \n\t"
+                "vle32.v        v29, (t2)               \n\t"
+                "add            t2, t2, %[LDC]          \n\t"
+                "vle32.v        v30, (t2)               \n\t"
+                "add            t2, t2, %[LDC]          \n\t"
+                "vle32.v        v31, (t2)               \n\t"
+                "j              INIT%=                  \n\t"
+                "ZERO%=:                                \n\t"
                 "vxor.vv        v28, v28, v28           \n\t"
                 "vxor.vv        v29, v29, v29           \n\t"
                 "vxor.vv        v30, v30, v30           \n\t"
                 "vxor.vv        v31, v31, v31           \n\t"
+                "INIT%=:                                \n\t"
+                "vsetvli        t0, x0, e16, m1         \n\t"
                 "vmv.v.i        v0, 1                   \n\t"  // init the scale
                 "vsll.vi        v1, v0, 4               \n\t"
                 "vfcvt.f.x.v    v0, v0                  \n\t"
@@ -3330,10 +3345,10 @@ static void gemm_kernel_i8i4_m4(size_t          blk_len,
                 "vse32.v        v30, (t3)               \n\t"
                 "vse32.v        v31, (t2)               \n\t"
                 : [A] "+r"(a_data), [B] "+r"(b_data)
-                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks)
+                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks), [ACC] "r"(from_c)
                 : "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
                   "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
-                  "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3");
+                  "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3", "memory");
 #endif
         }
     } else {
@@ -3468,6 +3483,12 @@ static void gemm_kernel_i8i4_m4(size_t          blk_len,
                   "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3", "s1", "s2", "s3", "s4");
         }
     }
+}
+
+// One 32-column panel of the 4-row kernel; with acc the sums start from c (the k-blocks are
+// added in order, so a k split into chunks gives the same bits as one pass).
+void gemm_kernel_i8i4_m4_panel(const uint8_t * a, const uint8_t * b, float * c, size_t k_blks, size_t ldc, bool acc) {
+    gemm_kernel_i8i4_m4(32, a, b, nullptr, c, 4, 32, k_blks, ldc, acc);
 }
 
 static void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
