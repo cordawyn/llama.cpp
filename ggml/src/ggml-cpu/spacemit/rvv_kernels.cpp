@@ -633,18 +633,22 @@ static void permute_transpose_impl(const ggml_tensor * src0,
                                    int                 nth) {
     GGML_ASSERT(n_src_stride == sizeof(int32_t) || n_src_stride == sizeof(int16_t));
 
-    if (n_src_stride == sizeof(int32_t)) {
-        for (int64_t bi = ith; bi < batch; bi += nth) {
-            rvv_transposed_s32_mn_to_nm((int8_t *) ((char *) dst->data + bi * batch_stride), n_dst_stride,
-                                        (int8_t *) ((char *) src0->data + bi * batch_stride), m_src_stride, m, n);
+    // Work items: a batch, or with fewer batches than threads a block of its dst rows, so that one
+    // batch (the delta-net's conv input under a drafter's replay, a sequence) takes every thread.
+    const int64_t n_split = batch >= nth ? 1 : (nth + batch - 1) / batch;
+    const int64_t n_blk   = std::max<int64_t>(64, (n + n_split - 1) / n_split + 63) & ~(int64_t) 63;
+    const int64_t n_items = (n + n_blk - 1) / n_blk;
+    for (int64_t it = ith; it < batch * n_items; it += nth) {
+        const int64_t bi  = it / n_items;
+        const int64_t n0  = (it % n_items) * n_blk;
+        const int64_t nn  = std::min(n_blk, n - n0);
+        int8_t *      out = (int8_t *) dst->data + bi * batch_stride + n0 * n_dst_stride;
+        int8_t *      in  = (int8_t *) src0->data + bi * batch_stride + n0 * n_src_stride;
+        if (n_src_stride == sizeof(int32_t)) {
+            rvv_transposed_s32_mn_to_nm(out, n_dst_stride, in, m_src_stride, m, nn);
+        } else {
+            rvv_transposed_s16_mn_to_nm(out, n_dst_stride, in, m_src_stride, m, nn);
         }
-    } else if (n_src_stride == sizeof(int16_t)) {
-        for (int64_t bi = ith; bi < batch; bi += nth) {
-            rvv_transposed_s16_mn_to_nm((int8_t *) ((char *) dst->data + bi * batch_stride), n_dst_stride,
-                                        (int8_t *) ((char *) src0->data + bi * batch_stride), m_src_stride, m, n);
-        }
-    } else {
-        GGML_ABORT("not implemented");
     }
 }
 
