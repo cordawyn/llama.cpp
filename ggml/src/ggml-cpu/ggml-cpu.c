@@ -3878,28 +3878,30 @@ static void ggml_graph_compute_spert_kernel(int ith, int nth, void * user_data) 
 #ifdef GGML_BUILD_MEASURE
 
 // GGML_OP_TIMES=1 times each op of the CPU graphs and prints a table at exit.
-// Graphs that decode one token are kept apart from the rest.
+// Graphs that decode one token, and graphs of 2 to 15 tokens (a speculative check), are kept
+// apart from the rest.
 // wall: thread 0's time from the previous barrier to this op's barrier.
 // busy: the time each thread spent in the op, summed over threads.
 // The first graph of each kind (llama-bench's warm-up, the first touch of mapped weights) is
 // timed whole and left out of the tables. Major page faults are counted a graph; with
 // GGML_OP_TIMES=2 also a node.
 #define GGML_OP_TIMES_N (GGML_OP_COUNT*GGML_TYPE_COUNT)
+#define GGML_OP_TIMES_CLASSES 3 // one token, 2 to 15, more
 
 static bool                ggml_op_times_on;
 static bool                ggml_op_times_faults; // GGML_OP_TIMES=2: major page faults too, a syscall a node
-static uint64_t            ggml_op_times_graph_flt[2];
-static uint64_t            ggml_op_times_seen[2];      // graphs of the kind, the first included
-static uint64_t            ggml_op_times_first_us[2];
-static uint64_t            ggml_op_times_first_flt[2];
-static uint64_t            ggml_op_times_flt_graphs[2]; // graphs after the first with any fault
-static uint64_t            ggml_op_times_flt_max[2];
+static uint64_t            ggml_op_times_graph_flt[GGML_OP_TIMES_CLASSES];
+static uint64_t            ggml_op_times_seen[GGML_OP_TIMES_CLASSES];      // graphs of the kind, the first included
+static uint64_t            ggml_op_times_first_us[GGML_OP_TIMES_CLASSES];
+static uint64_t            ggml_op_times_first_flt[GGML_OP_TIMES_CLASSES];
+static uint64_t            ggml_op_times_flt_graphs[GGML_OP_TIMES_CLASSES]; // graphs after the first with any fault
+static uint64_t            ggml_op_times_flt_max[GGML_OP_TIMES_CLASSES];
 static int                 ggml_op_times_nth;
-static atomic_uint_fast64_t ggml_op_times_busy[2][GGML_OP_TIMES_N];
-static uint64_t            ggml_op_times_wall[2][GGML_OP_TIMES_N];
-static uint64_t            ggml_op_times_calls[2][GGML_OP_TIMES_N];
-static uint64_t            ggml_op_times_graphs[2];
-static uint64_t            ggml_op_times_graph_us[2];
+static atomic_uint_fast64_t ggml_op_times_busy[GGML_OP_TIMES_CLASSES][GGML_OP_TIMES_N];
+static uint64_t            ggml_op_times_wall[GGML_OP_TIMES_CLASSES][GGML_OP_TIMES_N];
+static uint64_t            ggml_op_times_calls[GGML_OP_TIMES_CLASSES][GGML_OP_TIMES_N];
+static uint64_t            ggml_op_times_graphs[GGML_OP_TIMES_CLASSES];
+static uint64_t            ggml_op_times_graph_us[GGML_OP_TIMES_CLASSES];
 
 // The matrix products again, by weight: its name without the layer ("blk.N."), type and shape.
 #define GGML_OP_TIMES_W 128
@@ -3912,7 +3914,7 @@ struct ggml_op_times_weight {
     double   macs, cols;  // multiply-adds; activation columns, each expert's counted
 };
 
-static struct ggml_op_times_weight ggml_op_times_w[2][GGML_OP_TIMES_W];
+static struct ggml_op_times_weight ggml_op_times_w[GGML_OP_TIMES_CLASSES][GGML_OP_TIMES_W];
 
 // thread 0 only
 static void ggml_op_times_weight_add(int cls, const struct ggml_tensor * node, uint64_t wall_us, uint64_t faults) {
@@ -3962,9 +3964,11 @@ struct ggml_op_times_node {
     uint64_t calls, wall_us, faults;
 };
 
-static struct ggml_op_times_node ggml_op_times_nodes[2][GGML_OP_TIMES_NODES];
-static uint64_t ggml_op_times_small_n[2], ggml_op_times_small_us[2], ggml_op_times_nodes_n[2];
-static uint64_t ggml_op_times_barrier_us[2];
+static struct ggml_op_times_node ggml_op_times_nodes[GGML_OP_TIMES_CLASSES][GGML_OP_TIMES_NODES];
+static uint64_t ggml_op_times_small_n[GGML_OP_TIMES_CLASSES];
+static uint64_t ggml_op_times_small_us[GGML_OP_TIMES_CLASSES];
+static uint64_t ggml_op_times_nodes_n[GGML_OP_TIMES_CLASSES];
+static uint64_t ggml_op_times_barrier_us[GGML_OP_TIMES_CLASSES];
 
 // thread 0 only
 static void ggml_op_times_node_add(int cls, const struct ggml_tensor * node, uint64_t wall_us, uint64_t faults) {
@@ -4007,22 +4011,33 @@ static int ggml_op_times_key(const struct ggml_tensor * node) {
     return node->op*GGML_TYPE_COUNT + (node->src[0] ? node->src[0]->type : 0);
 }
 
-// a graph decodes one token when its inp_pos holds one position (four with M-RoPE)
+// A graph's tokens: those of a ROPE that takes inp_pos, which holds four positions a token with
+// M-RoPE. Without such a ROPE, inp_pos's length; without inp_pos, the most.
 static int ggml_op_times_class(const struct ggml_cgraph * cgraph) {
+    int64_t n = -1;
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        for (int j = 0; j < GGML_MAX_SRC && cgraph->nodes[i]->src[j]; j++) {
-            const struct ggml_tensor * t = cgraph->nodes[i]->src[j];
-            if (strcmp(t->name, "inp_pos") == 0) {
-                return ggml_nelements(t) <= 4 ? 0 : 1;
+        const struct ggml_tensor * node = cgraph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC && node->src[j]; j++) {
+            if (strcmp(node->src[j]->name, "inp_pos") != 0) {
+                continue;
+            }
+            if (node->op == GGML_OP_ROPE && j == 1) {
+                n = node->src[0]->ne[2];
+                return n <= 1 ? 0 : n <= 15 ? 1 : 2;
+            }
+            if (n < 0) {
+                n = ggml_nelements(node->src[j]);
             }
         }
     }
-    return 1;
+    return n < 0 ? 2 : n <= 1 ? 0 : n <= 15 ? 1 : 2;
 }
 
 static void ggml_op_times_print(void) {
-    static const char * names[2] = { "single-token graphs", "other graphs" };
-    for (int c = 0; c < 2; c++) {
+    static const char * names[GGML_OP_TIMES_CLASSES] = {
+        "single-token graphs", "graphs of 2 to 15 tokens", "other graphs"
+    };
+    for (int c = 0; c < GGML_OP_TIMES_CLASSES; c++) {
         if (ggml_op_times_seen[c] == 0) {
             continue;
         }
