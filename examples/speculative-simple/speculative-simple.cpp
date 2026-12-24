@@ -73,6 +73,58 @@ struct spec_timer {
 
     ~spec_timer() { acc += ggml_time_us() - t0; }
 };
+
+// LLAMA_SPEC_FORCE=<file>: the generated tokens are the file's (token ids, separated by white
+// space), not the target's. A draft is accepted while it matches them, so the drafter is
+// measured on another machine's output. Counts where the target's own token differs.
+struct spec_force {
+    std::vector<llama_token> toks;
+    size_t                   k         = 0;
+    int                      n_checked = 0;
+    int                      n_differ  = 0;
+
+    bool load() {
+        const char * path = getenv("LLAMA_SPEC_FORCE");
+        if (path == nullptr) {
+            return false;
+        }
+        FILE * f = fopen(path, "r");
+        GGML_ASSERT(f != nullptr && "LLAMA_SPEC_FORCE: cannot open the file");
+        int t;
+        while (fscanf(f, "%d", &t) == 1) {
+            toks.push_back(t);
+        }
+        fclose(f);
+        return true;
+    }
+
+    // ids: the target's own tokens for the step; returns the file's, empty at its end
+    llama_tokens apply(const llama_tokens & draft, const llama_tokens & ids) {
+        size_t a = 0;
+        while (a < draft.size() && k + a < toks.size() && draft[a] == toks[k + a]) {
+            a++;
+        }
+        // the target saw the file's tokens before each of its first a + 1 positions
+        for (size_t j = 0; j <= a && j < ids.size() && k + j < toks.size(); j++) {
+            n_checked++;
+            n_differ += ids[j] != toks[k + j];
+        }
+        llama_tokens out(draft.begin(), draft.begin() + a);
+        if (k + a < toks.size()) {
+            out.push_back(toks[k + a]);
+        }
+        if (out.size() == a) {
+            out.clear(); // the file ends inside the draft: stop
+        }
+        k += out.size();
+        return out;
+    }
+
+    void print() const {
+        LOG_INF("forced: %zu of the file's %zu tokens; the target's own token differs at %d of %d positions\n",
+                k, toks.size(), n_differ, n_checked);
+    }
+};
 #endif
 
 int main(int argc, char ** argv) {
@@ -230,6 +282,8 @@ int main(int argc, char ** argv) {
 
 #ifdef GGML_BUILD_MEASURE
     spec_times st;
+    spec_force force;
+    const bool forced = force.load();
 #endif
 
     while (true) {
@@ -374,6 +428,12 @@ int main(int argc, char ** argv) {
         auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
 #ifdef GGML_BUILD_MEASURE
         st.t_us[SPEC_SAMPLE] += ggml_time_us() - t0_sample;
+        if (forced) {
+            ids = force.apply(draft, ids);
+            if (ids.empty()) {
+                break;
+            }
+        }
 #endif
 
         //LOG_DBG("ids: %s\n", string_from(ctx_tgt, ids).c_str());
@@ -494,6 +554,9 @@ int main(int argc, char ** argv) {
 #ifdef GGML_BUILD_MEASURE
     LOG_INF("\n");
     st.print();
+    if (forced) {
+        force.print();
+    }
 #endif
 
 
