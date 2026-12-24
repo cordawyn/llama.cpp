@@ -14,6 +14,67 @@
 #include <vector>
 #include <utility>
 
+#ifdef GGML_BUILD_MEASURE
+// measurement build only: the wall time of each part of a step, printed at exit
+enum spec_part { SPEC_DRAFT, SPEC_CKPT, SPEC_CHECK, SPEC_PROCESS, SPEC_SAMPLE, SPEC_ACCEPT, SPEC_N_PART };
+
+static const char * const spec_part_names[SPEC_N_PART] = { "draft",    "checkpoints", "check",
+                                                           "catch-up", "sampling",    "accept" };
+
+struct spec_times {
+    int64_t t_us[SPEC_N_PART] = {};
+    int64_t t_step_us         = 0;
+    int     n_steps           = 0;    // fresh drafts and rechecks
+    int     n_recheck         = 0;    // checks of a partial draft restored from a checkpoint
+    int     n_drafted         = 0;    // tokens drafted, fresh drafts only
+
+    std::vector<int64_t> t_check_us;  // [batch size]: the check's time
+    std::vector<int>     n_check;     // [batch size]: checks of that size
+
+    void add_check(size_t n_tokens, int64_t t) {
+        if (t_check_us.size() <= n_tokens) {
+            t_check_us.resize(n_tokens + 1);
+            n_check.resize(n_tokens + 1);
+        }
+        t_check_us[n_tokens] += t;
+        n_check[n_tokens]++;
+    }
+
+    void print() const {
+        if (n_steps == 0) {
+            return;
+        }
+        int64_t t_parts = 0;
+        LOG_INF("step times: %d steps (%d rechecks), %.1f ms a step\n", n_steps, n_recheck, t_step_us / 1e3 / n_steps);
+        for (int i = 0; i < SPEC_N_PART; ++i) {
+            t_parts += t_us[i];
+            LOG_INF("  %-12s %8.1f ms a step\n", spec_part_names[i], t_us[i] / 1e3 / n_steps);
+        }
+        LOG_INF("  %-12s %8.1f ms a step\n", "rest", (t_step_us - t_parts) / 1e3 / n_steps);
+        if (n_drafted > 0) {
+            LOG_INF("  draft: %.2f tokens a fresh step, %.1f ms a drafted token\n",
+                    (double) n_drafted / (n_steps - n_recheck), t_us[SPEC_DRAFT] / 1e3 / n_drafted);
+        }
+        for (size_t n = 0; n < n_check.size(); ++n) {
+            if (n_check[n] > 0) {
+                LOG_INF("  check of %2zu tokens: %4d times, %8.1f ms\n", n, n_check[n],
+                        t_check_us[n] / 1e3 / n_check[n]);
+            }
+        }
+    }
+};
+
+// adds the wall time of its scope to acc
+struct spec_timer {
+    int64_t & acc;
+    int64_t   t0;
+
+    explicit spec_timer(int64_t & acc) : acc(acc), t0(ggml_time_us()) {}
+
+    ~spec_timer() { acc += ggml_time_us() - t0; }
+};
+#endif
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -167,7 +228,15 @@ int main(int argc, char ** argv) {
 
     const auto t_dec_start = ggml_time_us();
 
+#ifdef GGML_BUILD_MEASURE
+    spec_times st;
+#endif
+
     while (true) {
+#ifdef GGML_BUILD_MEASURE
+        const spec_timer tm_step(st.t_step_us);
+        st.n_steps++;
+#endif
         // generate or reuse draft tokens
         //
         // this is the most important part of the speculation. the more probable tokens that are provided here
@@ -182,6 +251,9 @@ int main(int argc, char ** argv) {
                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), seq_id));
 
             if (use_ckpt_dft) {
+#ifdef GGML_BUILD_MEASURE
+                const spec_timer tm(st.t_us[SPEC_CKPT]);
+#endif
                 ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             }
 
@@ -201,7 +273,16 @@ int main(int argc, char ** argv) {
                 /* .prompt     = */ &prompt_tgt,
                 /* .result     = */ &draft, // output
             };
-            common_speculative_draft(spec);
+            {
+#ifdef GGML_BUILD_MEASURE
+                const spec_timer tm(st.t_us[SPEC_DRAFT]);
+#endif
+                common_speculative_draft(spec);
+            }
+#ifdef GGML_BUILD_MEASURE
+            st.n_drafted += draft.size();
+            const spec_timer tm_ckpt(st.t_us[SPEC_CKPT]);
+#endif
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
@@ -220,6 +301,9 @@ int main(int argc, char ** argv) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
             }
         } else {
+#ifdef GGML_BUILD_MEASURE
+            st.n_recheck++;
+#endif
             // we have a previous (partial) draft to reuse from checkpoint restoration
             if (use_ckpt_tgt) {
                 GGML_ASSERT(!ckpt.empty());
@@ -237,18 +321,40 @@ int main(int argc, char ** argv) {
             }
 
 
+#ifdef GGML_BUILD_MEASURE
+            const int64_t t0 = ggml_time_us();
+#endif
             llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+#ifdef GGML_BUILD_MEASURE
+            llama_synchronize(ctx_tgt);
+            const int64_t t = ggml_time_us() - t0;
+            st.t_us[SPEC_CHECK] += t;
+            st.add_check(draft.size() + 1, t);
+#endif
         }
 
         // feed the batch to the speculative implementation(s) - this drives the draft model, MTP, Eagle3, etc.
-        if (!common_speculative_process(spec, batch_tgt)) {
-            LOG_ERR("%s", "failed to process speculative batch\n");
-            break;
+        {
+#ifdef GGML_BUILD_MEASURE
+            const spec_timer tm(st.t_us[SPEC_PROCESS]);
+#endif
+            if (!common_speculative_process(spec, batch_tgt)) {
+                LOG_ERR("%s", "failed to process speculative batch\n");
+                break;
+            }
+#ifdef GGML_BUILD_MEASURE
+            if (ctx_dft) {
+                llama_synchronize(ctx_dft);
+            }
+#endif
         }
 
         // only save the sampler sampler state if we use checkpoints
         common_sampler_ptr smpl_save;
         if (use_ckpt_tgt) {
+#ifdef GGML_BUILD_MEASURE
+            const spec_timer tm(st.t_us[SPEC_CKPT]);
+#endif
             smpl_save.reset(common_sampler_clone(smpl.get()));
         }
 
@@ -262,7 +368,13 @@ int main(int argc, char ** argv) {
         // available logits from the batch and sample the next token until we run out of logits or the sampler
         // disagrees with the draft
         //
+#ifdef GGML_BUILD_MEASURE
+        const int64_t t0_sample = ggml_time_us();
+#endif
         auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+#ifdef GGML_BUILD_MEASURE
+        st.t_us[SPEC_SAMPLE] += ggml_time_us() - t0_sample;
+#endif
 
         //LOG_DBG("ids: %s\n", string_from(ctx_tgt, ids).c_str());
 
@@ -272,6 +384,9 @@ int main(int argc, char ** argv) {
         // if the context doesn't support partial sequence removal, restore the checkpoint
         // and make the accepted tokens the new partial draft for the next iteration
         if (use_ckpt_tgt && ids.size() - 1 < n_draft) {
+#ifdef GGML_BUILD_MEASURE
+            const spec_timer tm(st.t_us[SPEC_CKPT]);
+#endif
             LOG_DBG("partial acceptance: %zu < %zu, restoring checkpoint\n", ids.size() - 1, n_draft);
 
             draft = std::move(ids);
@@ -296,6 +411,10 @@ int main(int argc, char ** argv) {
             continue;
         }
 
+#ifdef GGML_BUILD_MEASURE
+        // accepting and printing the tokens, up to the end of the step
+        const spec_timer tm_accept(st.t_us[SPEC_ACCEPT]);
+#endif
         common_speculative_accept(spec, seq_id, ids.size() - 1);
 
         // full acceptance: consume the draft and commit accepted tokens
@@ -371,6 +490,11 @@ int main(int argc, char ** argv) {
     LOG_INF("\n");
     LOG_INF("target:\n\n");
     common_perf_print(ctx_tgt, smpl.get());
+
+#ifdef GGML_BUILD_MEASURE
+    LOG_INF("\n");
+    st.print();
+#endif
 
 
     common_speculative_free(spec);
